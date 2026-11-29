@@ -1,0 +1,456 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "video.h"
+#include "video_gpu.h"
+#include "video_win.h"
+#include <mfapi.h>
+#include <mferror.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstring>
+#include <cwchar>
+#include <cwctype>
+#include <mutex>
+#include <sstream>
+#include <stdexcept>
+#include <thread>
+
+namespace cap {
+using detail::Ptr;
+using Clock=std::chrono::steady_clock;
+using Ms=std::chrono::duration<double,std::milli>;
+namespace {
+struct Failure { HRESULT code; const wchar_t* where; };
+void ok(HRESULT hr,const wchar_t* where){if(FAILED(hr)) throw Failure{hr,where};}
+std::wstring message(Failure f){
+    std::wostringstream s;s<<f.where<<L" (0x"<<std::hex<<static_cast<unsigned>(f.code)<<L")";return s.str();
+}
+std::wstring attr(IMFAttributes* p,REFGUID key){
+    LPWSTR val=nullptr; UINT32 n=0;
+    if(FAILED(p->GetAllocatedString(key,&val,&n)))return {};
+    std::wstring r(val,n);CoTaskMemFree(val);return r;
+}
+std::vector<Ptr<IMFActivate>> enumerate(){
+    Ptr<IMFAttributes> a;
+    ok(MFCreateAttributes(a.put(),1),L"采集设备枚举失败");
+    ok(a->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID),L"设备类型不可用");
+    IMFActivate** arr=nullptr;UINT32 n=0;
+    ok(MFEnumDeviceSources(a.get(),&arr,&n),L"找不到采集设备");
+    std::vector<Ptr<IMFActivate>> result;
+    for(UINT32 i=0;i<n;++i)result.emplace_back(arr[i]);
+    CoTaskMemFree(arr);
+    auto rank=[](const Ptr<IMFActivate>& a){
+        auto n=attr(a.get(),MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME);
+        std::transform(n.begin(),n.end(),n.begin(),[](wchar_t c){return wchar_t(std::towlower(c));});
+        for(auto tag:{L"hdmi",L"capture",L"采集",L"elgato",L"avermedia",L"magewell"})
+            if(n.find(tag)!=n.npos)return 3;
+        if(n.find(L"usb video")!=n.npos)return 2;
+        if(n.find(L"camera")!=n.npos||n.find(L"webcam")!=n.npos)return 0;
+        return 1;
+    };
+    std::stable_sort(result.begin(),result.end(),[&](const auto& a,const auto& b){return rank(a)>rank(b);});
+    return result;
+}
+struct Source {
+    Ptr<IMFActivate> activate;Ptr<IMFMediaSource> source;
+    explicit Source(const std::wstring& id){
+        auto list=enumerate();
+        if(list.empty())throw Failure{MF_E_NOT_FOUND,L"没有可用的视频采集设备"};
+        auto it=std::find_if(list.begin(),list.end(),[&](auto& a){return attr(a.get(),MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK)==id;});
+        if(!id.empty()&&it==list.end())throw Failure{MF_E_NOT_FOUND,L"所选采集设备已断开"};
+        activate=(it==list.end()?list.front():*it);
+        ok(activate->ActivateObject(IID_IMFMediaSource,source.ppv()),L"无法打开设备，请检查摄像头权限或关闭其他占用程序");
+    }
+    ~Source(){if(source)source->Shutdown();if(activate)activate->ShutdownObject();}
+};
+std::vector<Mode> allModes(IMFSourceReader* r){
+    std::vector<Mode> modes;
+    for(DWORD i=0;i<2048;++i){
+        Ptr<IMFMediaType> mt;
+        if(FAILED(r->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM,i,mt.put())))break;
+        UINT32 w=0,h=0,num=0,den=0;GUID sub{};
+        if(FAILED(MFGetAttributeSize(mt.get(),MF_MT_FRAME_SIZE,&w,&h))||!w||!h||w>8192||h>8192)continue;
+        MFGetAttributeRatio(mt.get(),MF_MT_FRAME_RATE,&num,&den);mt->GetGUID(MF_MT_SUBTYPE,&sub);
+        std::wstring fmt;
+        if(sub==MFVideoFormat_RGB32)fmt=L"RGB32";
+        else if(sub==MFVideoFormat_RGB24)fmt=L"RGB24";
+        else for(int b=0;b<4;++b){auto c=(sub.Data1>>(b*8))&255;fmt+=wchar_t(c>=32&&c<127?c:'?');}
+        modes.push_back({int(i),int(w),int(h),den?double(num)/den:0,fmt});
+    }
+    return modes;
+}
+double score(const Mode& m){
+    double size=double(m.width)*m.height;
+    return std::min(m.fps,60.)*1e5 + std::min(size,1920.*1080)-std::max(0.,size-1920.*1080)*.25+
+           ((m.format==L"NV12"||m.format==L"YUY2")?1e4:0);
+}
+struct Async final:IMFSourceReaderCallback{
+    std::atomic<ULONG> refs{1};
+    std::mutex m;std::condition_variable cv;
+    bool ready=false;HRESULT hr=S_OK;DWORD flags=0;LONGLONG ts=0;Ptr<IMFSample> sample;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID ri,void** pp) override{
+        if(!pp)return E_POINTER;
+        if(ri==IID_IUnknown||ri==__uuidof(IMFSourceReaderCallback)){*pp=this;AddRef();return S_OK;}
+        *pp=nullptr;return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override{return ++refs;}
+    ULONG STDMETHODCALLTYPE Release() override{auto n=--refs;if(!n)delete this;return n;}
+    HRESULT STDMETHODCALLTYPE OnReadSample(HRESULT h,DWORD,DWORD f,LONGLONG t,IMFSample* s) override{
+        std::lock_guard<std::mutex> lk(m);
+        if(s)s->AddRef();
+        sample=Ptr<IMFSample>(s);hr=h;ts=t;flags=f;ready=true;cv.notify_one();return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnFlush(DWORD) override{return S_OK;}
+    HRESULT STDMETHODCALLTYPE OnEvent(DWORD,IMFMediaEvent*) override{return S_OK;}
+};
+struct Geometry { UINT32 w=0,h=0;LONG stride=0;double par=1; };
+Geometry geometry(IMFSourceReader* reader){
+    Ptr<IMFMediaType> mt;ok(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM,mt.put()),L"无法读取采集格式");
+    Geometry g;ok(MFGetAttributeSize(mt.get(),MF_MT_FRAME_SIZE,&g.w,&g.h),L"无效视频尺寸");
+    if(!g.w||!g.h||g.w>8192||g.h>8192)throw Failure{E_INVALIDARG,L"视频尺寸超出限制"};
+    UINT32 px=1,py=1;
+    if(SUCCEEDED(MFGetAttributeRatio(mt.get(),MF_MT_PIXEL_ASPECT_RATIO,&px,&py))&&px&&py)
+        g.par=std::clamp(double(px)/py,.05,20.);
+    UINT32 rawStride=0;
+    if(SUCCEEDED(mt->GetUINT32(MF_MT_DEFAULT_STRIDE,&rawStride)))g.stride=LONG(rawStride);
+    else ok(MFGetStrideForBitmapInfoHeader(MFVideoFormat_RGB32.Data1,g.w,&g.stride),L"无法读取采集行距");
+    return g;
+}
+FramePtr unpack(IMFSample* sample,Geometry g,LONGLONG ts){
+    Ptr<IMFMediaBuffer> buf;
+    DWORD count=0; sample->GetBufferCount(&count);
+    if(count==1)ok(sample->GetBufferByIndex(0,buf.put()),L"读取帧失败");
+    else ok(sample->ConvertToContiguousBuffer(buf.put()),L"合并视频缓冲失败");
+    Ptr<IMF2DBuffer> buf2;
+    buf->QueryInterface(IID_IMF2DBuffer,buf2.ppv());
+    auto f=std::make_shared<Frame>();f->width=int(g.w);f->height=int(g.h);f->timestamp=ts;f->pixelAspect=g.par;
+    f->pixels.resize(size_t(g.w)*g.h*4);
+    BYTE* top=nullptr; LONG stride=g.stride; bool planar=buf2&&SUCCEEDED(buf2->Lock2D(&top,&stride));
+    if(!planar){
+        DWORD len=0; ok(buf->Lock(&top,nullptr,&len),L"访问视频帧失败");
+        auto pitch=std::llabs(static_cast<long long>(stride));
+        if(pitch*(g.h-1)+g.w*4ull>len){buf->Unlock();return {};}
+        if(stride<0)top+=pitch*(g.h-1);
+    }
+    if(std::llabs(static_cast<long long>(stride))>=g.w*4ull){
+        for(UINT32 y=0;y<g.h;++y)std::memcpy(f->pixels.data()+size_t(y)*g.w*4,top+ptrdiff_t(y)*stride,g.w*4);
+    }else f.reset();
+    if(planar)buf2->Unlock2D();else buf->Unlock();
+    return f;
+}
+// Cheap duplicate rejection only in interpolation mode: many consoles carry a
+// 30 Hz game in a 60 Hz HDMI stream. Confirm sparse matches by full comparison.
+bool same(const FramePtr& a,const FramePtr& b){
+    if(!a||!b||a->width!=b->width||a->height!=b->height)return false;
+    auto n=a->pixels.size();
+    for(size_t i=0;i+3<n;i+=std::max<size_t>(4,(n/512)&~size_t(3))){
+        if(std::memcmp(a->pixels.data()+i,b->pixels.data()+i,3))return false;
+    }
+    return a->pixels==b->pixels;
+}
+}
+std::vector<Device> VideoPipeline::devices(){
+    std::vector<Device> v;try{for(auto& a:enumerate())v.push_back({attr(a.get(),MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK),attr(a.get(),MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME)});}catch(...){}return v;
+}
+std::vector<Mode> VideoPipeline::modes(const std::wstring& id){
+    try{Source s(id);Ptr<IMFSourceReader> r;ok(MFCreateSourceReaderFromMediaSource(s.source.get(),nullptr,r.put()),L"无法读取模式");return allModes(r.get());}catch(...){return {};}
+}
+struct VideoPipeline::Impl{
+    HWND hwnd;mutable std::mutex m;
+    std::thread capture,render;std::atomic<bool> quit{true};
+    VideoOptions opts;VideoStats info; FramePtr latest;Clock::time_point arrival;
+    uint64_t seq=0,revision=0;
+    std::function<void(FramePtr)> rawCallback,shot;
+    std::vector<Mode> cachedModes;
+    std::wstring renderError;
+    HANDLE renderEnded=CreateEventW(nullptr,TRUE,TRUE,nullptr);
+    HANDLE dirty=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    explicit Impl(HWND h):hwnd(h){
+        if(!renderEnded||!dirty){if(renderEnded)CloseHandle(renderEnded);if(dirty)CloseHandle(dirty);throw std::runtime_error("CreateEvent");}
+    }
+    ~Impl(){CloseHandle(renderEnded);CloseHandle(dirty);}
+    void captureLoop(std::wstring id,int index);
+    void renderLoop();
+};
+void VideoPipeline::Impl::captureLoop(std::wstring id,int index){
+    HRESULT co=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+    try{
+        Source dev(id);Ptr<Async> cb(new Async);Ptr<IMFAttributes> attrs;
+        ok(MFCreateAttributes(attrs.put(),4),L"媒体属性初始化失败");
+        attrs->SetUINT32(MF_LOW_LATENCY,TRUE);
+        attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,TRUE);
+        attrs->SetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK,cb.get());
+        Ptr<IMFSourceReader> reader;
+        ok(MFCreateSourceReaderFromMediaSource(dev.source.get(),attrs.get(),reader.put()),L"无法创建采集读取器");
+        auto modes=allModes(reader.get());
+        {std::lock_guard<std::mutex> lk(m);cachedModes=modes;}
+        if(modes.empty())throw Failure{MF_E_INVALIDMEDIATYPE,L"没有支持的视频格式"};
+        auto choice=std::find_if(modes.begin(),modes.end(),[&](const auto& x){return x.index==index;});
+        if(choice==modes.end())choice=std::max_element(modes.begin(),modes.end(),[](auto& a,auto& b){return score(a)<score(b);});
+        auto stream=static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
+        Ptr<IMFMediaType> native;ok(reader->GetNativeMediaType(stream,choice->index,native.put()),L"无法选择输入模式");
+        Ptr<IMFSourceReaderEx> extended;
+        if(SUCCEEDED(reader->QueryInterface(__uuidof(IMFSourceReaderEx),extended.ppv()))){
+            DWORD sourceFlags=0;
+            ok(extended->SetNativeMediaType(stream,native.get(),&sourceFlags),L"设备拒绝原生输入模式");
+        }else ok(reader->SetCurrentMediaType(stream,nullptr,native.get()),L"设备拒绝输入模式");
+        Ptr<IMFMediaType> rgb;ok(MFCreateMediaType(rgb.put()),L"创建像素格式失败");
+        rgb->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Video);rgb->SetGUID(MF_MT_SUBTYPE,MFVideoFormat_RGB32);
+        // Pin size, rate and PAR while asking for a different pixel format.
+        // A subtype-only request permits the reader to renegotiate the mode.
+        for(const GUID* key:{&MF_MT_FRAME_SIZE,&MF_MT_FRAME_RATE,&MF_MT_PIXEL_ASPECT_RATIO}){
+            UINT64 packed=0;
+            if(SUCCEEDED(native->GetUINT64(*key,&packed)))
+                ok(rgb->SetUINT64(*key,packed),L"无法传递采集模式参数");
+        }
+        ok(reader->SetCurrentMediaType(stream,nullptr,rgb.get()),L"不支持转换为 BGRA，请尝试其他输入模式");
+        Ptr<IMFMediaType> actual;
+        ok(reader->GetCurrentMediaType(stream,actual.put()),L"无法确认 RGB32 输出模式");
+        for(const GUID* key:{&MF_MT_FRAME_SIZE,&MF_MT_FRAME_RATE,&MF_MT_PIXEL_ASPECT_RATIO}){
+            UINT64 wanted=0,got=0;
+            if(FAILED(rgb->GetUINT64(*key,&wanted)))continue;
+            if(FAILED(actual->GetUINT64(*key,&got))){
+                if(*key==MF_MT_PIXEL_ASPECT_RATIO && UINT32(wanted>>32)==UINT32(wanted))continue;
+                throw Failure{MF_E_INVALIDMEDIATYPE,L"设备未返回所需采集参数"};
+            }
+            if(wanted==got)continue;
+            if(*key!=MF_MT_FRAME_SIZE && (wanted>>32)*UINT32(got)==(got>>32)*UINT32(wanted))continue;
+            throw Failure{MF_E_INVALIDMEDIATYPE,L"返回的视频尺寸、帧率或像素比例与所选模式不符"};
+        }
+        Geometry g=geometry(reader.get());
+        {std::lock_guard<std::mutex> lk(m);info.deviceId=attr(dev.activate.get(),MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK);info.deviceName=attr(dev.activate.get(),MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME); info.sourceFps=choice->fps;info.status=L"等待 HDMI 信号";}
+        Clock::time_point measured=Clock::now();int frames=0;bool pending=false;
+        while(!quit){
+            if(!pending){ok(reader->ReadSample(stream,0,nullptr,nullptr,nullptr,nullptr),L"读取采集信号失败");pending=true;}
+            Ptr<IMFSample> s; HRESULT hr; DWORD flags;LONGLONG ts;
+            {std::unique_lock<std::mutex> lk(cb->m);
+             if(!cb->cv.wait_for(lk,std::chrono::milliseconds(30),[&]{return cb->ready;}))continue;
+             s=std::move(cb->sample);hr=cb->hr;flags=cb->flags;ts=cb->ts;cb->ready=false;pending=false;}
+            ok(hr,L"设备已断开或信号中断");
+            if(flags&(MF_SOURCE_READERF_ERROR|MF_SOURCE_READERF_ENDOFSTREAM))throw Failure{MF_E_END_OF_STREAM,L"视频流已结束，请重新连接"};
+            if(flags&MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED)g=geometry(reader.get());
+            if(!s)continue;
+            auto now=Clock::now();auto f=unpack(s.get(),g,ts);if(!f)continue;
+            std::function<void(FramePtr)> raw;
+            {std::lock_guard<std::mutex> lk(m);latest=f;arrival=now;++seq;raw=rawCallback;
+             info.width=f->width;info.height=f->height;info.live=true;
+             if(info.status==L"等待 HDMI 信号")info.status=L"已连接";
+             ++frames;double dt=Ms(now-measured).count();if(dt>=1000){info.sourceFps=frames*1000./dt;measured=now;frames=0;}}
+            SetEvent(dirty);if(raw)raw(std::move(f));
+        }
+        reader->Flush(stream);
+    }catch(Failure f){std::lock_guard<std::mutex> lk(m);info.status=message(f);info.live=false;latest.reset();++seq;}
+    catch(...){std::lock_guard<std::mutex> lk(m);info.status=L"采集线程异常";info.live=false;latest.reset();++seq;}
+    SetEvent(dirty);if(SUCCEEDED(co))CoUninitialize();
+}
+namespace {
+struct RenderTimer{
+    HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,2 /* HIGH_RESOLUTION */,TIMER_ALL_ACCESS);
+    RenderTimer(){if(!timer)timer=CreateWaitableTimerW(nullptr,FALSE,nullptr);}
+    ~RenderTimer(){if(timer)CloseHandle(timer);}
+    void wait(HANDLE dirty,Clock::time_point due){
+        auto ns=std::chrono::duration_cast<std::chrono::nanoseconds>(due-Clock::now()).count();
+        if(ns<=0)return;
+        LARGE_INTEGER when{};when.QuadPart=-std::max<long long>(1,ns/100);
+        if(timer && SetWaitableTimer(timer,&when,0,nullptr,nullptr,FALSE)){
+            HANDLE hs[]={dirty,timer};WaitForMultipleObjects(2,hs,FALSE,INFINITE);
+        }else WaitForSingleObject(dirty,static_cast<DWORD>((ns+999999)/1000000));
+    }
+};
+bool sceneChange(const Frame& a,const Frame& b){
+    if(a.width!=b.width||a.height!=b.height)return true;
+    int hist[16]{};int diff=0,n=0;
+    for(int y=0;y<a.height;y+=std::max(1,a.height/24))
+        for(int x=0;x<a.width;x+=std::max(1,a.width/32)){
+            size_t i=4ull*(y*a.width+x);
+            auto value=[&](const Frame& f){return (f.pixels[i]+2*f.pixels[i+1]+f.pixels[i+2])/4;};
+            int u=value(a),v=value(b);++hist[u/16];--hist[v/16];diff+=std::abs(u-v);++n;
+        }
+    int distance=0;for(int z:hist)distance+=std::abs(z);
+    return diff>42*n && distance>n*.52;
+}
+}
+void VideoPipeline::Impl::renderLoop(){
+    std::function<void(FramePtr)> take;
+    try {
+        detail::Gpu gpu(hwnd);RenderTimer timer;FramePtr previous;
+        uint64_t seen=0,rev=~uint64_t(0);
+        detail::Crop stable{},candidate{};int repeats=0;
+        bool active=false,generatedRecently=false;int lastTarget=0,failedSr=0,failedFlow=0;
+        Clock::time_point lastGenerated{};
+        auto lastUnique=Clock::now(),deadline=lastUnique,measure=lastUnique,inspect=lastUnique;
+        double duration=0,directMs=0,extraMs=0;bool directMeasured=false;int presented=0; RECT lastRect{};
+        while(!quit){
+            FramePtr f;VideoOptions o;Clock::time_point stamp;bool changed,newFrame;
+            {
+                // Do not poll/present in a tight loop on a still source. A timed
+                // wake also catches resize while the source is paused.
+                auto due=Clock::now()+std::chrono::milliseconds(120);
+                if(active)due=std::min(due,deadline);
+                timer.wait(dirty,due);
+                std::lock_guard<std::mutex> lk(m);
+                if(quit)break;
+                f=latest;stamp=arrival;o=opts;newFrame=seq!=seen;changed=rev!=revision;
+                seen=seq;rev=revision;take=std::move(shot);
+            }
+            if(!f){
+                if(take){take({});take={};}
+                previous={};active=false;gpu.clearHistory();continue;
+            }
+            auto now=Clock::now();RECT r{};GetClientRect(hwnd,&r);
+            bool resized=r.right!=lastRect.right||r.bottom!=lastRect.bottom;lastRect=r;
+            if(o.sr!=failedSr)failedSr=0;
+            if(o.targetFps!=failedFlow)failedFlow=0;
+            if(failedSr)o.sr=0;
+            if(failedFlow)o.targetFps=0;
+            if(o.targetFps!=lastTarget){
+                gpu.clearHistory();previous.reset();active=false;generatedRecently=false;lastTarget=o.targetFps;
+                newFrame=true; // Show the latest real frame immediately on disable.
+            }
+            bool duplicate=o.targetFps && newFrame && same(f,previous);
+            bool updated=newFrame&&!duplicate;
+            if(updated){
+                double dt=previous?double(f->timestamp-previous->timestamp)/10000.:0;
+                if(dt<=0 && previous)dt=Ms(stamp-lastUnique).count();
+                bool valid=o.targetFps && previous && dt>1000./o.targetFps*1.13 && dt<=100 &&
+                           Ms(stamp-lastUnique).count()<150 && !sceneChange(*previous,*f);
+                if(!valid){active=false;gpu.clearHistory();}
+                gpu.upload(*f);
+                if(valid&&gpu.pair()){
+                    if(!active)deadline=now;
+                    active=true;duration=dt;
+                }
+                if(previous&&(previous->width!=f->width||previous->height!=f->height)){
+                    stable={};candidate={};repeats=0;
+                }
+                previous=f;lastUnique=stamp;
+            }
+            if(o.autoCrop&&!o.original && newFrame && now>=inspect){
+                detail::Crop c;
+                if(detail::detectCrop(f->pixels.data(),f->width,f->height,c)){
+                    if(detail::similar(c,candidate))++repeats;
+                    else{candidate=c;repeats=1;}
+                    if(repeats>=3)stable=candidate;
+                }else repeats=0;
+                inspect=now+std::chrono::milliseconds(160);
+            }
+            bool tick=active&&now>=deadline;
+            if(!(take||changed||resized||tick||(!active&&updated)))continue;
+            auto crop=o.autoCrop?stable:detail::Crop{};
+            crop.l+=o.left;crop.t+=o.top;crop.r+=o.right;crop.b+=o.bottom;
+            crop=detail::clampCrop(o.original?detail::Crop{}:crop,f->width,f->height);
+            double t=active?std::clamp(Ms(now-lastUnique).count()/duration,0.,1.):1.;
+            FramePtr image;
+            auto submitted=Clock::now();
+            try { gpu.present(o,crop,t,take?&image:nullptr); }
+            catch(const std::exception& e) {
+                if(!o.sr&&!o.targetFps)throw;
+                // Preserve a working direct path if optional resources fail
+                // (e.g. a vendor shader/compiler error or allocation failure).
+                failedSr=o.sr;failedFlow=o.targetFps;o.sr=0;o.targetFps=0;
+                active=false;generatedRecently=false;t=1;
+                gpu.present(o,crop,t,take?&image:nullptr);
+                std::string why=e.what();std::lock_guard<std::mutex> lk(m);
+                info.status=L"增强失败，已切回直通："+std::wstring(why.begin(),why.end());
+            }
+            auto after=Clock::now();++presented;
+            if(active&&t>.001&&t<.999&&r.right>0&&r.bottom>0){generatedRecently=true;lastGenerated=after;}
+            if(!active||Ms(after-lastGenerated).count()>200)generatedRecently=false;
+            if(!take&&!changed&&!resized) {
+                double elapsed=std::min(100.,Ms(after-submitted).count());
+                if(!o.sr&&!active) {
+                    directMs=directMeasured?.95*directMs+.05*elapsed:elapsed;
+                    directMeasured=true;extraMs=0;
+                } else extraMs=.9*extraMs+.1*std::max(0.,elapsed-directMs);
+            }
+            if(active && tick){
+                auto step=std::chrono::duration_cast<Clock::duration>(Ms(1000./o.targetFps));
+                // Never submit a burst of stale synthetic frames after a stall.
+                deadline+=step;
+                if(deadline<=after)deadline+=step*((after-deadline)/step+1);
+            }
+            if(t>=1 && active && Ms(after-lastUnique).count()>duration*1.5)
+                active=false;
+            {
+                std::lock_guard<std::mutex> lk(m);
+                info.srActive=o.sr>0 && r.right>0 && r.bottom>0;info.flowActive=active&&generatedRecently;info.holdMs=active?duration:0;
+                info.cropWidth=f->width-crop.l-crop.r;info.cropHeight=f->height-crop.t-crop.b;
+                info.displayAspect=f->pixelAspect*info.cropWidth/info.cropHeight;
+                info.frameAgeMs=Ms(after-(o.targetFps?lastUnique:stamp)).count()+
+                                (active?(1.-t)*duration:0.);
+                info.enhancementMs=(o.sr||active)?extraMs:0;
+                double elapsed=Ms(after-measure).count();
+                if(elapsed>=1000){info.presentFps=presented*1000./elapsed;measure=after;presented=0;}
+            }
+            if(take){auto cb=std::move(take);cb(std::move(image));}
+        }
+    } catch(const std::exception& e) {
+        std::string s=e.what();std::lock_guard<std::mutex> lk(m);
+        renderError=L"图形链路失败："+std::wstring(s.begin(),s.end());
+        info.srActive=info.flowActive=false;info.holdMs=info.presentFps=0;
+    } catch(...) {
+        std::lock_guard<std::mutex> lk(m);renderError=L"图形设备不可用";
+        info.srActive=info.flowActive=false;info.holdMs=info.presentFps=0;
+    }
+    if(take)take({});
+    {
+        std::lock_guard<std::mutex> lk(m);
+        take=std::move(shot);
+    }
+    if(take)take({});
+    SetEvent(renderEnded);
+}
+VideoPipeline::VideoPipeline(HWND h):p(std::make_unique<Impl>(h)){}
+VideoPipeline::~VideoPipeline(){stop();}
+void VideoPipeline::start(const std::wstring& id,int modeIndex){
+    stop();
+    {std::lock_guard<std::mutex> lk(p->m);p->quit=false;p->info={};p->renderError.clear();p->info.status=L"正在连接采集设备";p->seq=0;}
+    ResetEvent(p->renderEnded);
+    p->render=std::thread(&Impl::renderLoop,p.get());
+    p->capture=std::thread(&Impl::captureLoop,p.get(),id,modeIndex);
+}
+void VideoPipeline::stop(){
+    p->quit=true;SetEvent(p->dirty);
+    if(p->capture.joinable())p->capture.join();
+    if(p->render.joinable()){
+        // DXGI may synchronously message its HWND owner during Present/resize.
+        // Dispatch sent messages while joining, without draining input commands.
+        while(MsgWaitForMultipleObjects(1,&p->renderEnded,FALSE,INFINITE,QS_SENDMESSAGE)==WAIT_OBJECT_0+1){
+            MSG msg{};PeekMessageW(&msg,nullptr,0,0,PM_NOREMOVE);
+        }
+        p->render.join();
+    }
+    std::function<void(FramePtr)> cb;
+    {std::lock_guard<std::mutex> lk(p->m);p->latest.reset();p->info={};p->cachedModes.clear();cb=std::move(p->shot);}
+    if(cb)cb({});
+}
+void VideoPipeline::options(const VideoOptions& o){
+    {std::lock_guard<std::mutex> lk(p->m);p->opts=o;p->opts.targetFps=o.targetFps?std::clamp(o.targetFps,30,240):0;
+     p->opts.sr=std::clamp(o.sr,0,2);p->opts.gamma=std::clamp(o.gamma,.5f,2.f);
+     ++p->revision;}
+    SetEvent(p->dirty);
+}
+VideoStats VideoPipeline::stats() const{
+    std::lock_guard<std::mutex> lk(p->m);
+    auto s=p->info;
+    if(!p->renderError.empty()){s.live=false;s.status=p->renderError;}
+    else if(s.live&&Ms(Clock::now()-p->arrival).count()>1500){
+        s.live=false;s.srActive=s.flowActive=false;s.presentFps=s.sourceFps=s.holdMs=0;s.status=L"采集卡已连接，等待新的视频帧";
+    }
+    return s;
+}
+void VideoPipeline::onRaw(std::function<void(FramePtr)> cb){std::lock_guard<std::mutex> lk(p->m);p->rawCallback=std::move(cb);}
+void VideoPipeline::snapshot(std::function<void(FramePtr)> cb){
+    std::function<void(FramePtr)> rejected;
+    {std::lock_guard<std::mutex> lk(p->m);if(!p->info.live||p->shot||p->quit||!p->renderError.empty())rejected=std::move(cb);else p->shot=std::move(cb);}
+    if(rejected)rejected({});
+    SetEvent(p->dirty);
+}
+FramePtr VideoPipeline::latestRaw() const{std::lock_guard<std::mutex> lk(p->m);return p->latest;}
+std::vector<Mode> VideoPipeline::availableModes() const{std::lock_guard<std::mutex> lk(p->m);return p->cachedModes;}
+}

@@ -1,0 +1,9 @@
+{
+  "type": "synthetic reference only",
+  "reference_size": [
+    432,
+    160
+  ],
+  "bilinear_luma_psnr_db": 24.457,
+  "edgenet_luma_psnr_db": 26.523
+}

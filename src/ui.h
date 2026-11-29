@@ -1,0 +1,89 @@
+#pragma once
+#include <windows.h>
+#include <functional>
+#include <string>
+#include <vector>
+#include <utility>
+
+namespace capui {
+
+// Lightweight native Win32 shell. All methods and callbacks run on the UI thread.
+struct Options {
+    std::wstring deviceId, inputId, outputId, profile=L"默认";
+    bool showOsd=true;
+    int modeIndex = -1;
+    bool superResolution = false;
+    int srQuality = 1; // 1 balanced, 2 quality
+    bool frameGeneration = false;
+    int targetFps = 120;
+    bool autoCrop = true;
+    bool original = false;
+    bool integerScale = false;
+    bool cover = true;
+    int cropLeft=0, cropTop=0, cropRight=0, cropBottom=0;
+    float brightness=0, contrast=1, gamma=1;
+    bool exclusiveAudio=false, mute=false, leveling=false, nightMode=false;
+    float volume=.45f;
+    int audioDelayMs=0;
+};
+
+struct Status {
+    bool live=false, srActive=false, flowActive=false, recording=false;
+    double sourceFps=0, presentFps=0, videoDelayMs=0;
+    std::wstring deviceName, mode, algorithm, message, audioMessage;
+};
+
+enum class Action {
+    ToggleSuperResolution, ToggleFrameGeneration, Snapshot, ToggleRecord,
+    ToggleFullscreen, ToggleMute, OpenSettings, ShowDevices, SelectDevice,
+    ApplyOptions, Close, Refresh, Tick, ChooseFolder
+};
+
+class Window {
+public:
+    using Callback = std::function<void(Action, const Options&)>;
+    Window();
+    ~Window();
+    Window(const Window&) = delete;
+    // Register callback before create(). Callback is never invoked after destroy().
+    void setCallback(Callback cb);
+    bool create(HINSTANCE instance, const std::wstring& title=L"capplayer");
+    int run();
+    void destroy();
+    HWND hwnd() const { return root_; }
+    HWND videoHost() const { return video_; }
+    void setOptions(const Options& o);
+    Options options() const { return options_; }
+    void setStatus(const Status& s);
+    void setDevices(const std::vector<std::pair<std::wstring,std::wstring>>& devices);
+    void setModes(const std::vector<std::pair<int,std::wstring>>& modes);
+    void setAudioEndpoints(const std::vector<std::pair<std::wstring,std::wstring>>& inputs, const std::vector<std::pair<std::wstring,std::wstring>>& outputs);
+    void setAspect(double aspect); // source/display aspect used by WM_SIZING; 0 disables lock
+    void presentMessage(const std::wstring& text);
+    void setFullscreen(bool enabled);
+    bool fullscreen() const { return fullscreen_; }
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+    HWND root_=nullptr, video_=nullptr, menu_=nullptr, osd_=nullptr, settings_=nullptr;
+    HINSTANCE instance_=nullptr;
+    Options options_{};
+    Status status_{};
+    Callback callback_;
+    std::vector<std::pair<std::wstring,std::wstring>> devices_;
+    bool fullscreen_=false;
+    RECT restoreRect_{};
+    DWORD restoreStyle_=0, restoreExStyle_=0;
+    double aspect_=0;
+    bool menuVisible_=true;
+    UINT_PTR hideTimer_=0;
+    void notify(Action a);
+    void layout();
+    void showMenu(bool show);
+    void openSettings();
+    static LRESULT CALLBACK rootProc(HWND,UINT,WPARAM,LPARAM);
+    static LRESULT CALLBACK panelProc(HWND,UINT,WPARAM,LPARAM);
+    static LRESULT CALLBACK videoProc(HWND,UINT,WPARAM,LPARAM);
+};
+
+} // namespace capui

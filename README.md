@@ -1,0 +1,60 @@
+# CapPlayer · 采集卡播放器
+
+为 **HDMI 源 → USB/PCIe 采集卡 → Windows 屏幕与扬声器** 做的本地播放器。打开就是采集画面，不建场景，不推流。原生 C++17 / Win32，无浏览器内核、后台服务、插件市场或联网模型。**0.1.0 是可安装的实验版，还没有通过 Switch 真机延迟与稳定性验收。**
+
+## 安装和开始
+
+- 运行 **[CapPlayer-0.1.0-x64-setup.exe](dist/CapPlayer-0.1.0-x64-setup.exe)**。安装到当前用户的 `%LOCALAPPDATA%\Programs\CapPlayer`，从开始菜单启动。无需管理员权限。安装程序未做 Authenticode 签名，散列见 [SHA256SUMS](dist/SHA256SUMS)。
+- 需要 Windows 10/11 x64、D3D11 feature level 11.0 显卡、能通过 Media Foundation 打开的采集设备。Windows N 需先启用 Media Feature Pack；截图和录像使用系统 WIC / H.264 / AAC 组件。
+- 接入 HDMI 和采集卡，关闭占用设备的 OBS 等软件，允许桌面应用访问摄像头及麦克风。首次优先识别采集卡；以后按设备符号链接恢复输入模式和源档。若设备名称不足以自动识别，按 **F2 → 设备与配置**。
+- 若无声，打开 **声音与同步**：程序优先匹配同一物理设备容器，其次匹配唯一的设备名称，不会盲用系统默认麦克风。根据需要选择采集音频端点和扬声器；独占请求失败会明确回退共享。初次音量 45%，逐档记忆。
+- **超分 / 补帧在新档案里都关闭。** 已显式开启并保存的档案下次会恢复。快节奏操作建议先用直通。启用补帧增加约一个真实帧周期的前视等待，还有计算、显示开销。
+
+## 操作
+
+| 操作 | 方法 |
+|---|---|
+| 唤出底栏 | 移动鼠标；闲置约 3 秒隐藏 |
+| 全屏 / 返回 | 双击画面、F11；Esc 退全屏 |
+| 设备 / 设置 | F2。设备下拉可手选，刷新可重试连接 |
+| 超分 / 补帧 | 底栏各自切换；设置可选 EdgeNet 2× 强度和目标 60 / 120 / 144 / 240 Hz。实际提交速率看 OSD |
+| 原始裁切 / 恢复裁切 | O。可调整四边像素、色彩和整数缩放 |
+| 静音、音量 | M 或底栏音量控件 |
+| 截图 / 开始、停止录制 | P / R 或底栏。首次选本地目录，之后时间戳命名；设置中可更换目录 |
+| 手动切换 HDMI 源档 | 设置中填写档名并点“切换 / 新建档”，如 Switch、电视盒子。Windows 无法总是区分同一卡背后的 HDMI 源 |
+
+“等比铺满”遇到屏幕与信号比例不同时裁掉超出窗口的内容；取消则保全画面，允许留边。**保留所有内容、无边、比例不变**仅在两者比例相同时能同时成立。整数放大会使该取舍更明显。
+
+**截图**是经过显示处理的 PNG（不含菜单/OSD）。**录制**取裁边、调色、超分、补帧前的采集帧和监听调音前的立体声，首选 H.264/AAC MP4；系统编码格式不可用时，提示并改用 MJPEG/PCM AVI（单文件 1800 MiB 上限）。两者都不是 HDMI 码流无损复制。程序不上传截图、不收集遥测、不检查更新。配置只在当前用户 `HKCU\Software\CapPlayer`。卸载用 Windows“已安装的应用”，不会删除游玩片段。
+
+## 构建
+
+**Windows**：Visual Studio 2022（C++ 桌面工作负载与 Windows 10/11 SDK）、CMake ≥ 3.20。在 x64 开发者命令提示符中：
+
+```bat
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
+build\Release\CapPlayer.exe
+```
+
+打包需 **NSIS 3.11**（含 amd64 Unicode stub）。源码中已有权重、着色器、资源和 notices，不必联网或安装推理框架：
+
+```bat
+mkdir dist
+makensis /DAPP_EXE="%CD%\build\Release\CapPlayer.exe" /DDIST="%CD%\dist" packaging\installer.nsi
+```
+
+**本次交付使用的交叉构建**：Debian 13，MinGW-w64 GCC 14 POSIX x64、Ninja、CMake 和 NSIS 3.11：
+
+```sh
+cmake -S . -B build-win -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-x64.cmake -DCMAKE_BUILD_TYPE=Release
+cmake --build build-win
+mkdir -p dist && makensis -V2 packaging/installer.nsi
+python3 tools/source_bundle.py
+(cd dist && sha256sum CapPlayer-0.1.0-* > SHA256SUMS)
+```
+
+**验证**：Linux 下 `cmake -S . -B build-linux && cmake --build build-linux && ctest --test-dir build-linux --output-on-failure` 检查音频 DSP 和画面几何。Windows 另有配置档、WIC、UI、端点和启动退出测试；在交互式桌面用 `video_gpu_test.exe` 测真实 D3D11 着色器，用 `ui_export_smoke.exe --mp4` 测系统编码器。详见 [交付报告](docs/DELIVERY.md)、[视频算法、指标与图片](docs/VIDEO.md)、[真机验收步骤](docs/ACCEPTANCE.md)。
+
+源码布局：`src/video*.cpp` 采集与图形，`shaders/` 模型与复现，`src/audio*` 监听/DSP，`src/ui.*` 中文交互，`src/export.*` 导出，`src/config.*` 与 `src/main.cpp` 设备生命周期、配置和同步，`tests/` 离线测试。自有代码与生成的模型不要求任何厂商 SDK；预编译工具链相关许可见 [notices](notices/README.txt)。

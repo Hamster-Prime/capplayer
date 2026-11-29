@@ -1,0 +1,22 @@
+name: Windows native build
+on: [workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure and build
+        run: |
+          cmake -S . -B build -A x64
+          cmake --build build --config Release --parallel
+      - name: Offline unit and GUI smoke tests
+        run: |
+          ctest --test-dir build -C Release --output-on-failure
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          python tests/check_shaders.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CapPlayer-Windows-x64
+          path: build/Release/CapPlayer.exe
