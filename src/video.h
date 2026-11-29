@@ -8,11 +8,13 @@
 
 namespace cap {
 struct Device { std::wstring id, name; };
-struct Mode { int index=-1, width=0, height=0; double fps=0; std::wstring format; };
+enum class Scan { Unknown, Progressive, Interlaced, Mixed };
+struct Mode { int index=-1, width=0, height=0; double fps=0; std::wstring format; Scan scan=Scan::Unknown; };
 struct Frame {
     int width=0, height=0; // BGRA, tightly packed, top row first
     int64_t timestamp=0;  // source clock, in 100 ns
     std::vector<uint8_t> pixels;
+    bool discontinuity=false; // MF sample flag: never synthesize across this boundary
     double pixelAspect=1.0; // MF_MT_PIXEL_ASPECT_RATIO (sample width / height)
 };
 using FramePtr = std::shared_ptr<const Frame>;
@@ -24,8 +26,10 @@ struct VideoOptions {
     float brightness=0, contrast=1, gamma=1; // [-.5,.5], [.5,2], [.5,2]
 };
 struct VideoStats {
-    bool live=false, srActive=false, flowActive=false;
-    int width=0,height=0,cropWidth=0,cropHeight=0;
+    bool live=false, srActive=false, flowActive=false, flowOverloaded=false;
+    int width=0,height=0,cropWidth=0,cropHeight=0,viewWidth=0,viewHeight=0;
+    bool native1to1=false;
+    Scan inputScan=Scan::Unknown;
     double displayAspect=0;
     // frameAgeMs: selected content age at Present return; excludes source,
     // capture-card/driver buffering, compositor scanout and panel response.

@@ -131,9 +131,10 @@ void Gpu::upload(const Frame& f){
     g.ctx->UpdateSubresource(t.tex.get(),0,nullptr,f.pixels.data(),g.w*4,0);
     g.count=std::min(2,g.count+1);g.motionReady=false;
 }
-void Gpu::present(const VideoOptions& opt,Crop crop,double fraction,FramePtr* copy) {
-    auto& g=*d;if(!g.count)return;
-    RECT rc{};if(!GetClientRect(g.window,&rc)||rc.right<=0||rc.bottom<=0)return;
+Gpu::PresentInfo Gpu::present(const VideoOptions& opt,Crop crop,double fraction,FramePtr* copy) {
+    PresentInfo result{};
+    auto& g=*d;if(!g.count)return result;
+    RECT rc{};if(!GetClientRect(g.window,&rc)||rc.right<=0||rc.bottom<=0)return result;
     if(rc.right!=g.vw||rc.bottom!=g.vh){
         g.back.reset();ck(g.chain->ResizeBuffers(0,rc.right,rc.bottom,DXGI_FORMAT_UNKNOWN,0),"Resize back buffer");
         Ptr<ID3D11Texture2D> buf;ck(g.chain->GetBuffer(0,__uuidof(ID3D11Texture2D),buf.ppv()),"Get back buffer");
@@ -161,17 +162,34 @@ void Gpu::present(const VideoOptions& opt,Crop crop,double fraction,FramePtr* co
             input=g.generated.srv.get();
         }
     }
+    if(opt.original)crop={};
     u.clip[0]=float(crop.l);u.clip[1]=float(crop.t);u.clip[2]=float(g.w-crop.r-crop.l);u.clip[3]=float(g.h-crop.b-crop.t);
-    auto v=layout(g.vw,g.vh,int(u.clip[2]),int(u.clip[3]),opt.cover,opt.integerScale,g.pixelAspect);
+    // Original mode is a diagnostic full-frame view: never let cover discard
+    // source pixels. Fit keeps strict aspect ratio and may leave bars.
+    const bool cover=opt.cover&&!opt.original;
+    auto v=layout(g.vw,g.vh,int(u.clip[2]),int(u.clip[3]),cover,opt.integerScale,g.pixelAspect);
+    result.viewWidth=v.w;result.viewHeight=v.h;
+    result.native1to1=std::abs(v.w-u.clip[2])<1e-5 && std::abs(v.h-u.clip[3])<1e-5;
+    const bool minify=v.w<u.clip[2]-1e-5 || v.h<u.clip[3]-1e-5;
+    // Pixel centres must still coincide when the letterbox has an odd total
+    // width/height. Give the extra border pixel to the right/bottom side.
+    if(result.native1to1 || (opt.integerScale&&!minify)){
+        v.x=std::floor(v.x);v.y=std::floor(v.y);
+    }
     u.view[0]=float(v.x);u.view[1]=float(v.y);u.view[2]=float(v.w);u.view[3]=float(v.h);
+    u.phase[1]=result.native1to1?2.f:minify?3.f:opt.integerScale?1.f:0.f;
     u.controls[0]=opt.brightness;u.controls[1]=opt.contrast;u.controls[2]=opt.gamma;
-    if(opt.sr){
+    // Never apply sharpening on a native or shrinking output lattice.
+    const bool useSr=opt.sr && !result.native1to1 && !minify;
+    if(useSr){
         if(!g.residuals.tex)g.residuals=g.texture(g.w,g.h,DXGI_FORMAT_R16G16B16A16_FLOAT,true);
         g.shader(g.res,"resPS");g.shader(g.show,"showPS");g.pass(g.res.get(),g.residuals.rtv.get(),g.w,g.h,u,nullptr,input);
         u.controls[3]=opt.sr==1?.68f:1.f;
+        result.srActive=true;
     }
-    g.pass(opt.sr?g.show.get():g.plain.get(),g.back.get(),g.vw,g.vh,u,nullptr,input,nullptr,opt.sr?g.residuals.srv.get():nullptr);
+    g.pass(useSr?g.show.get():g.plain.get(),g.back.get(),g.vw,g.vh,u,nullptr,input,nullptr,useSr?g.residuals.srv.get():nullptr);
     if(copy)*copy=g.copy();
     ck(g.chain->Present(0,0),"Present");
+    return result;
 }
 }

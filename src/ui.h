@@ -19,7 +19,9 @@ struct Options {
     bool autoCrop = true;
     bool original = false;
     bool integerScale = false;
-    bool cover = true;
+    // Keep the source fully visible by default.  "Cover" is an explicit opt-in
+    // because cropping a dark/bright edge is destructive for a capture player.
+    bool cover = false;
     int cropLeft=0, cropTop=0, cropRight=0, cropBottom=0;
     float brightness=0, contrast=1, gamma=1;
     bool exclusiveAudio=false, mute=false, leveling=false, nightMode=false;
@@ -28,7 +30,7 @@ struct Options {
 };
 
 struct Status {
-    bool live=false, srActive=false, flowActive=false, recording=false;
+    bool live=false, srActive=false, flowActive=false, flowOverloaded=false, recording=false;
     double sourceFps=0, presentFps=0, videoDelayMs=0;
     std::wstring deviceName, mode, algorithm, message, audioMessage;
 };
@@ -65,20 +67,19 @@ public:
 private:
     struct Impl;
     Impl* impl_ = nullptr;
-    HWND root_=nullptr, video_=nullptr, menu_=nullptr, osd_=nullptr, settings_=nullptr;
+    HWND root_=nullptr, video_=nullptr, menu_=nullptr, osd_=nullptr, title_=nullptr, settings_=nullptr;
     HINSTANCE instance_=nullptr;
     Options options_{};
     Status status_{};
     Callback callback_;
     std::vector<std::pair<std::wstring,std::wstring>> devices_;
     bool fullscreen_=false;
-    RECT restoreRect_{};
-    DWORD restoreStyle_=0, restoreExStyle_=0;
+    WINDOWPLACEMENT restorePlacement_{sizeof(WINDOWPLACEMENT)};
     double aspect_=0;
-    bool menuVisible_=true;
-    UINT_PTR hideTimer_=0;
+    bool menuVisible_=false;
     void notify(Action a);
     void layout();
+    void positionDock();
     void showMenu(bool show);
     void openSettings();
     static LRESULT CALLBACK rootProc(HWND,UINT,WPARAM,LPARAM);

@@ -8,16 +8,64 @@ using namespace cap::detail;
 int main(){
     int w=160,h=96;
     std::vector<uint8_t> image(w*h*4);
+    auto fill=[&](int l,int t,int r,int b,uint8_t video,uint8_t black=0){
+        std::fill(image.begin(),image.end(),black);
+        for(int y=t;y<h-b;++y)for(int x=l;x<w-r;++x){
+            auto q=&image[(y*w+x)*4];q[0]=q[1]=q[2]=video;
+        }
+    };
     Crop c;
-    CHECK(!detectCrop(image.data(),w,h,c));
-    for(int y=8;y<h-13;y++)for(int x=6;x<w-4;x++){
-        auto p=&image[(y*w+x)*4];p[0]=85;p[1]=143;p[2]=240;
-    }
+    CHECK(!detectCrop(image.data(),w,h,c)); // blank / uninformative
+    fill(6,8,4,9,180,14);
     CHECK(detectCrop(image.data(),w,h,c));
-    CHECK(c.l==6&&c.t==8&&c.r==4&&c.b==13);
-    // Mild near-black codec noise is not content.
-    for(size_t i=0;i<image.size();i+=4)image[i]=std::max(image[i],uint8_t(14));
-    CHECK(detectCrop(image.data(),w,h,c)&&c.l==6&&c.b==13);
+    CHECK(c.l==6 && c.r==4 && c.t==8 && c.b==9); // modest offsets + codec noise
+    for(int darkWidth:{20,40,80}) {
+        fill(darkWidth,0,0,0,200);
+        CHECK(detectCrop(image.data(),w,h,c) && !hasCrop(c));
+        fill(0,0,darkWidth,0,200);
+        CHECK(detectCrop(image.data(),w,h,c) && !hasCrop(c));
+    }
+    fill(22,0,2,0,120); // tiny opposite margin must not "validate" a dark scene
+    CHECK(detectCrop(image.data(),w,h,c) && !hasCrop(c));
+
+    AutoCrop crop;
+    int64_t ms=0;
+    auto feed=[&](int l,int t,int r,int b,int brightness,int step=200){
+        fill(l,t,r,b,static_cast<uint8_t>(brightness),12);
+        crop.observe(image.data(),ms);ms+=step;
+    };
+    auto calibrate=[&]{
+        for(int i=0;i<8;++i){feed(6,8,6,8,100+(i%2)*70);if(hasCrop(crop.value()))return false;}
+        feed(6,8,6,8,100);
+        auto q=crop.value();return q.l==6 && q.r==6 && q.t==8 && q.b==8;
+    };
+    crop.configure(true,w,h);
+    for(int i=0;i<16;++i)feed(24,0,0,0,130+(i%2)*80);
+    CHECK(!hasCrop(crop.value())); // stable one-sided darkness
+    for(int i=0;i<16;++i)feed(6,8,6,8,130+(i%2)*80);
+    CHECK(!hasCrop(crop.value())); // already saw full frame: never follow scene cuts
+    crop.configure(false,w,h);
+    crop.configure(true,w,h);
+    CHECK(calibrate());
+    feed(0,0,0,0,0); // fade cannot move the locked aperture
+    CHECK(crop.value().l==6 && crop.value().t==8);
+    feed(0,8,0,8,180,1); // content inside pillarbox, real letterbox remains
+    CHECK(!crop.value().l && !crop.value().r && crop.value().t==8 && crop.value().b==8);
+    feed(0,0,0,0,140,1); // no debounce/dwell before returning content
+    CHECK(!hasCrop(crop.value()));
+    for(int i=0;i<16;++i)feed(6,8,6,8,130+(i%2)*80);
+    CHECK(!hasCrop(crop.value())); // discarded axes cannot creep back
+    crop.configure(false,w,h);
+    crop.configure(true,w,h);
+    for(int i=0;i<32;++i)feed(6,8,6,8,140);
+    CHECK(!hasCrop(crop.value())); // static splash looks like a box but isn't evidence
+    crop.configure(false,w,h);
+    crop.configure(true,w,h);
+    CHECK(calibrate());
+    feed(6,0,6,0,140,1);
+    CHECK(crop.value().l==6 && crop.value().r==6 && !crop.value().t && !crop.value().b);
+    crop.configure(true,2*w,2*h);
+    CHECK(!hasCrop(crop.value())); // a new native input mode can't inherit old margins
     c=clampCrop({900,900,900,900},160,96);
     CHECK(c.l+c.r<160&&c.t+c.b<96);
     auto a=layout(1600,900,1280,720,true,false);

@@ -1,10 +1,10 @@
 # CapPlayer · 采集卡播放器
 
-为 **HDMI 源 → USB/PCIe 采集卡 → Windows 屏幕与扬声器** 做的本地播放器。打开就是采集画面，不建场景，不推流。原生 C++17 / Win32，无浏览器内核、后台服务、插件市场或联网模型。**0.1.0 是可安装的实验版，还没有通过 Switch 真机延迟与稳定性验收。**
+为 **HDMI 源 → USB/PCIe 采集卡 → Windows 屏幕与扬声器** 做的本地播放器。打开就是采集画面，不建场景，不推流。原生 C++17 / Win32，无浏览器内核、后台服务、插件市场或联网模型。**0.1.1 是可安装的实验版，还没有通过 Switch 真机延迟与稳定性验收。**
 
 ## 安装和开始
 
-- 运行 **[CapPlayer-0.1.0-x64-setup.exe](dist/CapPlayer-0.1.0-x64-setup.exe)**。安装到当前用户的 `%LOCALAPPDATA%\Programs\CapPlayer`，从开始菜单启动。无需管理员权限。安装程序未做 Authenticode 签名，散列见 [SHA256SUMS](dist/SHA256SUMS)。
+- 运行 **[CapPlayer-0.1.1-x64-setup.exe](dist/CapPlayer-0.1.1-x64-setup.exe)**。安装到当前用户的 `%LOCALAPPDATA%\Programs\CapPlayer`，从开始菜单启动。无需管理员权限。安装程序未做 Authenticode 签名；另见 [0.1.1 源码包](dist/CapPlayer-0.1.1-source.zip) 和 [SHA256SUMS](dist/SHA256SUMS)。
 - 需要 Windows 10/11 x64、D3D11 feature level 11.0 显卡、能通过 Media Foundation 打开的采集设备。Windows N 需先启用 Media Feature Pack；截图和录像使用系统 WIC / H.264 / AAC 组件。
 - 接入 HDMI 和采集卡，关闭占用设备的 OBS 等软件，允许桌面应用访问摄像头及麦克风。首次优先识别采集卡；以后按设备符号链接恢复输入模式和源档。若设备名称不足以自动识别，按 **F2 → 设备与配置**。
 - 若无声，打开 **声音与同步**：程序优先匹配同一物理设备容器，其次匹配唯一的设备名称，不会盲用系统默认麦克风。根据需要选择采集音频端点和扬声器；独占请求失败会明确回退共享。初次音量 45%，逐档记忆。
@@ -14,7 +14,7 @@
 
 | 操作 | 方法 |
 |---|---|
-| 唤出底栏 | 移动鼠标；闲置约 3 秒隐藏 |
+| 唤出窗口控件 | 移入或移动鼠标可显示标题栏、细边框和底边的悬浮胶囊；离开窗口或静止约 3 秒隐藏。按住标题栏可拖动窗口 |
 | 全屏 / 返回 | 双击画面、F11；Esc 退全屏 |
 | 设备 / 设置 | F2。设备下拉可手选，刷新可重试连接 |
 | 超分 / 补帧 | 底栏各自切换；设置可选 EdgeNet 2× 强度和目标 60 / 120 / 144 / 240 Hz。实际提交速率看 OSD |
@@ -23,7 +23,9 @@
 | 截图 / 开始、停止录制 | P / R 或底栏。首次选本地目录，之后时间戳命名；设置中可更换目录 |
 | 手动切换 HDMI 源档 | 设置中填写档名并点“切换 / 新建档”，如 Switch、电视盒子。Windows 无法总是区分同一卡背后的 HDMI 源 |
 
-“等比铺满”遇到屏幕与信号比例不同时裁掉超出窗口的内容；取消则保全画面，允许留边。**保留所有内容、无边、比例不变**仅在两者比例相同时能同时成立。整数放大会使该取舍更明显。
+默认完整显示画面，允许留边。手动勾选“等比铺满”后，屏幕与信号比例不同时会裁掉超出窗口的内容。**保留所有内容、无边、比例不变**仅在两者比例相同时能同时成立。自动去黑边只接受稳定的对称黑边；单侧变黑不应缩放画面，无法可靠识别的边可手动微调。按 **O** 切换到原画，对比裁边前后。
+
+若采集卡与屏幕都是 1920×1080，可用 **F11 全屏 + O 切到原画** 检查细字或像素格（色彩还原默认、补帧关闭）。移动鼠标看 OSD：应显示 **1920×1080 → 1920×1080 (1:1)**；此时逐像素显示，不做重采样或超分。若驱动报告扫描方式，输入旁会注明“逐行”或“隔行”：在 **F2 → 设备与配置** 中确认选用 1080p 逐行，而非 1080i 隔行。窗口缩小时使用面积采样。游戏内部渲染分辨率低于 HDMI 输出，或采集卡送出的画面已经有阶梯时，1:1 会保留这些阶梯，并不能还原不存在的细节。
 
 **截图**是经过显示处理的 PNG（不含菜单/OSD）。**录制**取裁边、调色、超分、补帧前的采集帧和监听调音前的立体声，首选 H.264/AAC MP4；系统编码格式不可用时，提示并改用 MJPEG/PCM AVI（单文件 1800 MiB 上限）。两者都不是 HDMI 码流无损复制。程序不上传截图、不收集遥测、不检查更新。配置只在当前用户 `HKCU\Software\CapPlayer`。卸载用 Windows“已安装的应用”，不会删除游玩片段。
 
@@ -52,9 +54,9 @@ cmake -S . -B build-win -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-x64.cmake -D
 cmake --build build-win
 mkdir -p dist && makensis -V2 packaging/installer.nsi
 python3 tools/source_bundle.py
-(cd dist && sha256sum CapPlayer-0.1.0-* > SHA256SUMS)
+(cd dist && sha256sum CapPlayer-0.1.1-source.zip CapPlayer-0.1.1-x64-setup.exe > SHA256SUMS && sha256sum -c SHA256SUMS)
 ```
 
-**验证**：Linux 下 `cmake -S . -B build-linux && cmake --build build-linux && ctest --test-dir build-linux --output-on-failure` 检查音频 DSP 和画面几何。Windows 另有配置档、WIC、UI、端点和启动退出测试；在交互式桌面用 `video_gpu_test.exe` 测真实 D3D11 着色器，用 `ui_export_smoke.exe --mp4` 测系统编码器。详见 [交付报告](docs/DELIVERY.md)、[视频算法、指标与图片](docs/VIDEO.md)、[真机验收步骤](docs/ACCEPTANCE.md)。
+**验证**：Linux 下 `cmake -S . -B build-linux && cmake --build build-linux && ctest --test-dir build-linux --output-on-failure` 检查音频 DSP、画面几何和补帧节拍。Windows 另有配置档、WIC、UI、端点和启动退出测试；在交互式桌面用 `video_gpu_test.exe` 测真实 D3D11 着色器，用 `ui_export_smoke.exe --mp4` 测系统编码器。详见 [交付报告](docs/DELIVERY.md)、[视频算法、指标与图片](docs/VIDEO.md)、[真机验收步骤](docs/ACCEPTANCE.md)。
 
 源码布局：`src/video*.cpp` 采集与图形，`shaders/` 模型与复现，`src/audio*` 监听/DSP，`src/ui.*` 中文交互，`src/export.*` 导出，`src/config.*` 与 `src/main.cpp` 设备生命周期、配置和同步，`tests/` 离线测试。自有代码与生成的模型不要求任何厂商 SDK；预编译工具链相关许可见 [notices](notices/README.txt)。

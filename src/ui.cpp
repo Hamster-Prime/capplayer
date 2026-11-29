@@ -14,6 +14,9 @@ namespace {
 constexpr COLORREF surface=RGB(23,27,33), paper=RGB(244,246,249), ink=RGB(27,39,51),
     muted=RGB(170,182,196), mint=RGB(98,227,185);
 constexpr wchar_t rootClass[]=L"CapPlayer.Main", panelClass[]=L"CapPlayer.Overlay", videoClass[]=L"CapPlayer.Surface";
+constexpr wchar_t dockClass[]=L"CapPlayer.Dock";
+constexpr ULONGLONG idleMs=2900;
+constexpr int titleHeight=38, cornerDiameter=26;
 enum Id { Shot=101, Record, Sr, Flow, Mute, VolDown, VolUp, Full, Settings, Original,
     Dev=201, Mode, Profile, SwitchProfile, Rescan, Osd, Input, Output, Exclusive, Level, Night,
     Volume, Delay, AudioState, Quality, Target, AutoCrop, Raw, Pixel, Cover, Left, Top, Right, Bottom,
@@ -39,6 +42,31 @@ void draw(HDC dc,HFONT f,COLORREF color,RECT rect,const std::wstring& s,UINT fla
 void roundRegion(HWND h,int w,int ht,int r) {
     HRGN rg=CreateRoundRectRgn(0,0,w+1,ht+1,r,r); if(rg && !SetWindowRgn(h,rg,TRUE))DeleteObject(rg);
 }
+void pill(HDC dc,RECT r,COLORREF color){
+    auto oldP=SelectObject(dc,GetStockObject(NULL_PEN)),oldB=SelectObject(dc,GetStockObject(DC_BRUSH));
+    SetDCBrushColor(dc,color);
+    int d=r.bottom-r.top;RoundRect(dc,r.left,r.top,r.right,r.bottom,d,d);
+    SelectObject(dc,oldP);SelectObject(dc,oldB);
+}
+int windowDpi(HWND h){
+    // Windows 10 1607+; keep the player loadable on earlier Windows 10.
+    using Fn=UINT(WINAPI*)(HWND);
+    static auto query=(Fn)GetProcAddress(GetModuleHandleW(L"user32.dll"),"GetDpiForWindow");
+    if(query){auto dpi=query(h);if(dpi)return int(dpi);}
+    HDC dc=GetDC(h);int dpi=dc?GetDeviceCaps(dc,LOGPIXELSX):96;if(dc)ReleaseDC(h,dc);
+    return dpi;
+}
+void disableSystemOutline(HWND h){
+    // Windows 11 can still add a DWM-colored border outside WM_NCPAINT.
+    // DWMWA_BORDER_COLOR / DWMWA_COLOR_NONE; other releases ignore the hint.
+    HMODULE dwm=LoadLibraryExW(L"dwmapi.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if(!dwm)return;
+    using Fn=HRESULT(WINAPI*)(HWND,DWORD,LPCVOID,DWORD);
+    auto fn=(Fn)GetProcAddress(dwm,"DwmSetWindowAttribute");
+    DWORD none=0xfffffffeu;
+    if(fn)fn(h,34,&none,sizeof(none));
+    FreeLibrary(dwm);
+}
 void setText(HWND h,const std::wstring& s) { if(h)SetWindowTextW(h,s.c_str()); }
 std::wstring getText(HWND h) {
     int n=GetWindowTextLengthW(h);std::wstring s(size_t(n+1),L'\0');
@@ -63,38 +91,78 @@ std::wstring selectedId(HWND h,const Devices& list) {
 
 struct Window::Impl {
     Window& win;
-    HFONT textFont=nullptr,strongFont=nullptr,titleFont=nullptr;
+    HFONT textFont=nullptr,strongFont=nullptr,titleFont=nullptr,formFont=nullptr,formStrong=nullptr;
     HBRUSH pageBrush=CreateSolidBrush(paper);
     HWND empty=nullptr, toast=nullptr;
     HWND tooltip=nullptr;
     Devices inputs,outputs;
     std::vector<std::pair<int,std::wstring>> modes;
     std::vector<HWND> pages[3];
+    struct FormControl{HWND h;int x,y,w,height;bool strong;};
+    std::vector<FormControl> formControls;
+    int formDpi=96;
     std::array<RECT,std::size(dockIds)> hit{};
-    int page=0, hover=-1, dpi=96;
+    int page=0, hover=-1, captionHover=-1, captionPressed=-1, dpi=96;
     bool sync=false;
     POINT lastMouse{LONG_MIN,LONG_MIN};
     ULONGLONG lastActivity=0, expireToast=0;
     std::wstring toastMessage;
     explicit Impl(Window& w):win(w){}
-    ~Impl(){DeleteObject(textFont);DeleteObject(strongFont);DeleteObject(titleFont);DeleteObject(pageBrush);}
+    ~Impl(){DeleteObject(textFont);DeleteObject(strongFont);DeleteObject(titleFont);DeleteObject(formFont);DeleteObject(formStrong);DeleteObject(pageBrush);}
     int px(int v) const {return MulDiv(v,dpi,96);}
     HWND ctrl(int id) const {return GetDlgItem(win.settings_,id);}
-    void initFonts(){
-        HDC dc=GetDC(nullptr);if(dc){dpi=GetDeviceCaps(dc,LOGPIXELSX);ReleaseDC(nullptr,dc);}
+    void initFonts(int newDpi){
+        dpi=newDpi>0?newDpi:96;
+        auto oldFont=textFont,oldStrong=strongFont,oldTitle=titleFont;
         textFont=makeFont(px(14),false);strongFont=makeFont(px(14),true);titleFont=makeFont(px(23),true);
+        DeleteObject(oldFont);DeleteObject(oldStrong);DeleteObject(oldTitle);
     }
     void layoutDock(){
         RECT c{};GetClientRect(win.menu_,&c);
         int total=0;for(int v:dockWidths)total+=v;
-        int x=px(5), avail=(int)c.right-2*x, accumulated=0;
+        int x=px(15), avail=(int)c.right-2*x, accumulated=0;
         for(size_t i=0;i<hit.size();++i){int start=accumulated;accumulated+=dockWidths[i];
             hit[i]={x+avail*start/total,px(4),x+avail*accumulated/total,c.bottom-px(4)};}
-        roundRegion(win.menu_,c.right,c.bottom,px(18));
+        roundRegion(win.menu_,c.right,c.bottom,c.bottom);
         if(tooltip)for(size_t i=0;i<hit.size();++i){
             TOOLINFOW t{};t.cbSize=sizeof(t);t.hwnd=win.menu_;t.uId=dockIds[i];t.rect=hit[i];
             SendMessageW(tooltip,TTM_NEWTOOLRECTW,0,(LPARAM)&t);
         }
+    }
+    bool rounded() const {return !win.fullscreen_&&!IsZoomed(win.root_);}
+    void shapeShell(int w,int h) {
+        const int d=rounded()?px(cornerDiameter):0;
+        if(d)roundRegion(win.root_,w,h,d);
+        else SetWindowRgn(win.root_,nullptr,TRUE);
+        // One shaped child paints the hover title AND thin perimeter, leaving the
+        // D3D host entirely untouched in the interior.
+        const int b=std::max(1,px(1));
+        HRGN shell=d?CreateRoundRectRgn(0,0,w+1,h+1,d,d):CreateRectRgn(0,0,w,h);
+        HRGN inner=d?CreateRoundRectRgn(b,b,w-b+1,h-b+1,d-2*b,d-2*b):CreateRectRgn(b,b,w-b,h-b);
+        HRGN below=CreateRectRgn(0,px(titleHeight),w,h);
+        if(shell&&inner&&below){
+            CombineRgn(inner,inner,below,RGN_AND);CombineRgn(shell,shell,inner,RGN_DIFF);
+            if(SetWindowRgn(win.title_,shell,TRUE))shell=nullptr;
+        }
+        DeleteObject(shell);DeleteObject(inner);DeleteObject(below);
+    }
+    int edgeAt(POINT screen)const {
+        if(!rounded())return HTCLIENT;
+        RECT r{};GetWindowRect(win.root_,&r);
+        int b=std::max(4,px(6));bool l=screen.x<r.left+b,t=screen.y<r.top+b;
+        bool rr=screen.x>=r.right-b,bb=screen.y>=r.bottom-b;
+        if(t)return l?HTTOPLEFT:rr?HTTOPRIGHT:HTTOP;
+        if(bb)return l?HTBOTTOMLEFT:rr?HTBOTTOMRIGHT:HTBOTTOM;
+        return l?HTLEFT:rr?HTRIGHT:HTCLIENT;
+    }
+    RECT captionButton(int index)const {
+        RECT c{};GetClientRect(win.title_,&c);
+        int edge=c.right-px(7),step=px(42);
+        return {edge-(3-index)*step,px(4),edge-(2-index)*step,px(titleHeight-3)};
+    }
+    int captionAt(POINT p)const {
+        for(int k=0;k<3;++k){auto r=captionButton(k);if(PtInRect(&r,p))return k;}
+        return -1;
     }
     int indexAt(POINT p)const{
         for(size_t i=0;i<hit.size();++i)if(PtInRect(&hit[i],p))return(int)i;
@@ -103,7 +171,7 @@ struct Window::Impl {
     void updateVisibility(){
         bool live=win.status_.live;
         ShowWindow(empty,live?SW_HIDE:SW_SHOWNOACTIVATE);
-        ShowWindow(win.osd_,live&&win.options_.showOsd?SW_SHOWNOACTIVATE:SW_HIDE);
+        ShowWindow(win.osd_,live&&win.options_.showOsd&&win.menuVisible_?SW_SHOWNOACTIVATE:SW_HIDE);
     }
     void drawGlyph(HDC dc,int id,RECT slot,COLORREF fg){
         // Device-independent 24-unit glyphs, no symbol-font or icon-pack dependency.
@@ -139,12 +207,35 @@ struct Window::Impl {
     void paint(HWND h){
         PAINTSTRUCT ps;HDC dc=BeginPaint(h,&ps);RECT c;GetClientRect(h,&c);
         const auto& o=win.options_;const auto& s=win.status_;
-        if(h==win.menu_){fill(dc,c,surface);
+        if(h==win.title_){
+            fill(dc,c,RGB(103,120,130));
+            RECT bar{px(1),px(1),c.right-px(1),px(titleHeight)};fill(dc,bar,surface);
+            RECT accent{px(14),px(13),px(18),px(25)};pill(dc,accent,mint);
+            RECT label{px(28),0,captionButton(0).left,px(titleHeight)};
+            draw(dc,strongFont,RGB(239,244,249),label,getText(win.root_));
+            auto oldB=SelectObject(dc,GetStockObject(HOLLOW_BRUSH));
+            auto oldP=SelectObject(dc,GetStockObject(DC_PEN));SetDCPenColor(dc,RGB(233,239,245));
+            for(int k=0;k<3;++k){
+                RECT r=captionButton(k);if(captionHover==k)pill(dc,r,k==2?RGB(176,57,62):RGB(54,65,77));
+                int x=(r.left+r.right)/2,y=(r.top+r.bottom)/2,b=px(5);
+                if(k==1){
+                    Rectangle(dc,x-b,y-b,x+b+1,y+b+1);
+                    if(IsZoomed(win.root_)||win.fullscreen_){MoveToEx(dc,x-b+2,y-b-2,nullptr);LineTo(dc,x+b+2,y-b-2);LineTo(dc,x+b+2,y+b-1);}
+                }else {
+                    MoveToEx(dc,x-b,k?y-b:y,nullptr);LineTo(dc,x+b+1,k?y+b+1:y);
+                    if(k){MoveToEx(dc,x+b,y-b,nullptr);LineTo(dc,x-b-1,y+b+1);}
+                }
+            }
+            SelectObject(dc,oldP);SelectObject(dc,oldB);
+        }else if(h==win.menu_){
+            fill(dc,c,RGB(87,104,116));RECT inside=c;
+            InflateRect(&inside,-px(1),-px(1));pill(dc,inside,surface);
             for(size_t i=0;i<hit.size();++i){
                 RECT r=hit[i];bool active=(dockIds[i]==Record&&s.recording)||(dockIds[i]==Sr&&s.srActive)||(dockIds[i]==Flow&&s.flowActive)||(dockIds[i]==Mute&&o.mute);
-                if((int)i==hover){InflateRect(&r,-px(2),-px(1));fill(dc,r,RGB(43,52,62));}
+                if((int)i==hover){auto over=r;InflateRect(&over,-px(2),-px(1));pill(dc,over,RGB(43,52,62));}
                 std::wstring label=dockTitles[i];
                 if(dockIds[i]==Record&&s.recording)label=L"停止";
+                if(dockIds[i]==Flow&&s.flowOverloaded)label=L"过载";
                 if(dockIds[i]==Mute)label=o.mute?L"已静音":(L"音量 "+std::to_wstring((int)std::lround(o.volume*100)));
                 if(dockIds[i]==Full&&win.fullscreen_)label=L"还原";
                 if(dockIds[i]==Mute && r.right-r.left<px(65))label=o.mute?L"静音":std::to_wstring((int)std::lround(o.volume*100))+L"%";
@@ -178,50 +269,80 @@ struct Window::Impl {
         EndPaint(h,&ps);
     }
 
+    int fp(int v)const{return MulDiv(v,formDpi,96);}
+    void formControl(HWND c,int x,int y,int w,int h,bool strong){
+        formControls.push_back({c,x,y,w,h,strong});pages[page].push_back(c);
+        SendMessageW(c,WM_SETFONT,(WPARAM)(strong?formStrong:formFont),TRUE);
+    }
+    void fitSettings(int physicalDpi,RECT anchor,bool center){
+        // Scale this modeless tool independently: the player and the form can
+        // live on different monitors and open edits must survive the move.
+        MONITORINFO mi{sizeof(mi)};
+        if(!GetMonitorInfoW(MonitorFromRect(&anchor,MONITOR_DEFAULTTONEAREST),&mi))return;
+        RECT frame{};
+        auto style=(DWORD)GetWindowLongPtrW(win.settings_,GWL_STYLE),ex=(DWORD)GetWindowLongPtrW(win.settings_,GWL_EXSTYLE);
+        using Fn=BOOL(WINAPI*)(LPRECT,DWORD,BOOL,DWORD,UINT);
+        static auto adjust=(Fn)GetProcAddress(GetModuleHandleW(L"user32.dll"),"AdjustWindowRectExForDpi");
+        if(adjust)adjust(&frame,style,FALSE,ex,physicalDpi);else AdjustWindowRectEx(&frame,style,FALSE,ex);
+        int ncW=frame.right-frame.left,ncH=frame.bottom-frame.top;
+        const auto& work=mi.rcWork;
+        // Keep Apply/Cancel on screen even on a small or high-scaling display.
+        int next=std::max(1,std::min({physicalDpi,int((work.right-work.left-ncW)*96/710),
+                                                  int((work.bottom-work.top-ncH)*96/500)}));
+        if(next!=formDpi||!formFont){
+            formDpi=next;auto old=formFont,oldStrong=formStrong;
+            formFont=makeFont(fp(14),false);formStrong=makeFont(fp(14),true);
+            for(auto &c:formControls){
+                SetWindowPos(c.h,nullptr,fp(c.x),fp(c.y),fp(c.w),fp(c.height),SWP_NOZORDER|SWP_NOACTIVATE);
+                SendMessageW(c.h,WM_SETFONT,(WPARAM)(c.strong?formStrong:formFont),TRUE);
+            }
+            DeleteObject(old);DeleteObject(oldStrong);
+        }
+        int w=fp(710)+ncW,h=fp(500)+ncH;
+        int x=center?(anchor.left+anchor.right-w)/2:anchor.left;
+        int y=center?(anchor.top+anchor.bottom-h)/2:anchor.top;
+        x=std::clamp(x,int(work.left),std::max<int>(work.left,work.right-w));
+        y=std::clamp(y,int(work.top),std::max<int>(work.top,work.bottom-h));
+        SetWindowPos(win.settings_,nullptr,x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE);
+    }
     void createButton(HWND p,const wchar_t* text,int id,int x,int y,int w,int h,bool primary=false){
         HWND b=CreateWindowExW(0,L"BUTTON",text,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON,
-            px(x),px(y),px(w),px(h),p,(HMENU)(INT_PTR)id,win.instance_,nullptr);
-        SendMessageW(b,WM_SETFONT,(WPARAM)(primary?strongFont:textFont),TRUE);pages[page].push_back(b);
+            fp(x),fp(y),fp(w),fp(h),p,(HMENU)(INT_PTR)id,win.instance_,nullptr);
+        formControl(b,x,y,w,h,primary);
     }
     HWND label(HWND p,const wchar_t* text,int x,int y,int w,int h,bool strong=false){
-        HWND l=CreateWindowExW(0,L"STATIC",text,WS_CHILD|WS_VISIBLE,px(x),px(y),px(w),px(h),p,nullptr,win.instance_,nullptr);
-        SendMessageW(l,WM_SETFONT,(WPARAM)(strong?strongFont:textFont),TRUE);pages[page].push_back(l);return l;
+        HWND l=CreateWindowExW(0,L"STATIC",text,WS_CHILD|WS_VISIBLE,fp(x),fp(y),fp(w),fp(h),p,nullptr,win.instance_,nullptr);
+        formControl(l,x,y,w,h,strong);return l;
     }
     HWND edit(HWND p,int id,const wchar_t* text,int x,int y,int w,int h){
         HWND e=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",text,WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL,
-            px(x),px(y),px(w),px(h),p,(HMENU)(INT_PTR)id,win.instance_,nullptr);
-        SendMessageW(e,WM_SETFONT,(WPARAM)textFont,TRUE);pages[page].push_back(e);return e;
+            fp(x),fp(y),fp(w),fp(h),p,(HMENU)(INT_PTR)id,win.instance_,nullptr);
+        formControl(e,x,y,w,h,false);return e;
     }
     HWND combo(HWND p,int id,int x,int y,int w,int h){
         HWND c=CreateWindowExW(WS_EX_CLIENTEDGE,L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,
-            px(x),px(y),px(w),px(h),p,(HMENU)(INT_PTR)id,win.instance_,nullptr);
-        SendMessageW(c,WM_SETFONT,(WPARAM)textFont,TRUE);pages[page].push_back(c);return c;
+            fp(x),fp(y),fp(w),fp(h),p,(HMENU)(INT_PTR)id,win.instance_,nullptr);
+        formControl(c,x,y,w,h,false);return c;
     }
     HWND checkBox(HWND p,int id,const wchar_t* text,int x,int y,int w,int h){
         HWND c=CreateWindowExW(0,L"BUTTON",text,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,
-            px(x),px(y),px(w),px(h),p,(HMENU)(INT_PTR)id,win.instance_,nullptr);
-        SendMessageW(c,WM_SETFONT,(WPARAM)textFont,TRUE);pages[page].push_back(c);return c;
+            fp(x),fp(y),fp(w),fp(h),p,(HMENU)(INT_PTR)id,win.instance_,nullptr);
+        formControl(c,x,y,w,h,false);return c;
     }
     void switchPage(int next){
         page=std::clamp(next,0,2);
         for(int i=0;i<3;++i){
             for(HWND h:pages[i]) ShowWindow(h,i==page?SW_SHOW:SW_HIDE);
-            SendMessageW(ctrl(TabDev+i),WM_SETFONT,(WPARAM)(i==page?strongFont:textFont),TRUE);
+            SendMessageW(ctrl(TabDev+i),WM_SETFONT,(WPARAM)(i==page?formStrong:formFont),TRUE);
         }
     }
     void createSettings(){
+        RECT owner{};GetWindowRect(win.root_,&owner);
         HWND tab=CreateWindowExW(WS_EX_DLGMODALFRAME|WS_EX_CONTROLPARENT,panelClass,L"CapPlayer · 设置",
-            WS_POPUP|WS_CAPTION|WS_SYSMENU|WS_CLIPCHILDREN,0,0,100,100,win.root_,nullptr,win.instance_,&win);
+            WS_POPUP|WS_CAPTION|WS_SYSMENU|WS_CLIPCHILDREN,(owner.left+owner.right)/2,(owner.top+owner.bottom)/2,100,100,win.root_,nullptr,win.instance_,&win);
         if(!tab)return;
         win.settings_=tab;
-        RECT bounds{0,0,px(710),px(500)};
-        AdjustWindowRectEx(&bounds,(DWORD)GetWindowLongPtrW(tab,GWL_STYLE),FALSE,(DWORD)GetWindowLongPtrW(tab,GWL_EXSTYLE));
-        RECT owner{};GetWindowRect(win.root_,&owner);
-        MONITORINFO mi{};mi.cbSize=sizeof(mi);GetMonitorInfoW(MonitorFromWindow(win.root_,MONITOR_DEFAULTTONEAREST),&mi);
-        int ww=bounds.right-bounds.left,hh=bounds.bottom-bounds.top;
-        int x=std::max<int>(mi.rcWork.left,std::min<int>((owner.left+owner.right-ww)/2,mi.rcWork.right-ww));
-        int y=std::max<int>(mi.rcWork.top,std::min<int>((owner.top+owner.bottom-hh)/2,mi.rcWork.bottom-hh));
-        SetWindowPos(tab,HWND_TOP,x,y,ww,hh,0);
+        fitSettings(windowDpi(tab),owner,true);
         for(int i=0;i<3;++i)createButton(tab,i==0?L"设备与配置":i==1?L"画面增强":L"声音与同步",TabDev+i,24+i*126,16,116,32,i==0);
         createButton(tab,L"应用并关闭",Apply,478,449,116,34,true);
         createButton(tab,L"取消",Cancel,608,449,76,34);
@@ -336,8 +457,28 @@ struct Window::Impl {
         if(!readNumber(Delay,-500,500,val,true))return false;
         next.audioDelayMs=(int)val;win.setOptions(next);win.notify(Action::ApplyOptions);return true;
     }
+    bool pointerInside()const {
+        POINT p{};if(!GetCursorPos(&p))return false;
+        HWND h=WindowFromPoint(p);
+        // Owned popup dock deliberately straddles the window edge. Do not
+        // dismiss it while crossing between its protruding half and the video.
+        return h && (h==win.root_||IsChild(win.root_,h)||h==win.menu_||h==tooltip);
+    }
     void activity(){
+        if(IsIconic(win.root_))return;
         lastActivity=GetTickCount64();win.showMenu(true);
+    }
+    void pointerMove(HWND h,LPARAM lp,bool nc=false) {
+        TRACKMOUSEEVENT t{sizeof(t),DWORD(TME_LEAVE|(nc?TME_NONCLIENT:0)),h,0};TrackMouseEvent(&t);
+        POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};if(!nc)ClientToScreen(h,&p);
+        // Hiding a child under a stationary cursor synthesizes a WM_MOUSEMOVE
+        // for the uncovered surface. Only actual displacement may wake chrome.
+        if(p.x==lastMouse.x&&p.y==lastMouse.y)return;
+        lastMouse=p;activity();
+    }
+    void checkLeave(){
+        if(pointerInside())return;
+        lastMouse={LONG_MIN,LONG_MIN};win.showMenu(false);
     }
     void command(int id,int event){
         auto& o=win.options_;
@@ -361,7 +502,7 @@ struct Window::Impl {
         case TabDev:case TabVideo:case TabAudio:switchPage(id-TabDev);break;
         default:return;
         }
-        activity();
+        if(pointerInside())activity();else checkLeave();
         if(win.menu_)InvalidateRect(win.menu_,nullptr,FALSE);
     }
     void updateToast(const std::wstring& t) {
@@ -394,7 +535,6 @@ void Window::notify(Action a){if(callback_)callback_(a,options_);}
 
 bool Window::create(HINSTANCE h,const std::wstring& title){
     instance_=h?h:GetModuleHandleW(nullptr);
-    impl_->initFonts();
     auto reg=[&](const wchar_t* cls,WNDPROC proc,HBRUSH brush){
         WNDCLASSEXW wc{};wc.cbSize=sizeof(wc);wc.lpfnWndProc=proc;wc.hInstance=instance_;wc.lpszClassName=cls;
         if(proc==rootProc){
@@ -403,24 +543,37 @@ bool Window::create(HINSTANCE h,const std::wstring& title){
                 GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON),LR_SHARED);
         }
         wc.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));wc.hbrBackground=brush;wc.style=CS_DBLCLKS;
+        if(cls==dockClass)wc.style|=CS_DROPSHADOW;
         return RegisterClassExW(&wc)||GetLastError()==ERROR_CLASS_ALREADY_EXISTS;
     };
     if(!reg(rootClass,rootProc,(HBRUSH)GetStockObject(BLACK_BRUSH)) ||
-       !reg(panelClass,panelProc,nullptr) || !reg(videoClass,videoProc,(HBRUSH)GetStockObject(BLACK_BRUSH)))return false;
-    RECT client{0,0,960,540};
-    const DWORD style=WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN;
-    AdjustWindowRectEx(&client,style,FALSE,WS_EX_APPWINDOW);
-    root_=CreateWindowExW(WS_EX_APPWINDOW,rootClass,title.c_str(),style,CW_USEDEFAULT,CW_USEDEFAULT,
-                          client.right-client.left,client.bottom-client.top,nullptr,nullptr,instance_,this);
+       !reg(panelClass,panelProc,nullptr)||!reg(dockClass,panelProc,nullptr)||
+       !reg(videoClass,videoProc,(HBRUSH)GetStockObject(BLACK_BRUSH)))return false;
+    // Keep native system size/move/min/max commands, but remove the entire
+    // non-client area in WM_NCCALCSIZE. Chrome visibility never changes style.
+    const DWORD style=WS_POPUP|WS_THICKFRAME|WS_MINIMIZEBOX|WS_MAXIMIZEBOX|WS_SYSMENU|WS_CLIPCHILDREN;
+    POINT mouse{};GetCursorPos(&mouse);
+    MONITORINFO mi{sizeof(mi)};GetMonitorInfoW(MonitorFromPoint(mouse,MONITOR_DEFAULTTOPRIMARY),&mi);
+    RECT work=mi.rcWork;int w=std::min(960L,work.right-work.left),ht=std::min(540L,work.bottom-work.top);
+    root_=CreateWindowExW(WS_EX_APPWINDOW,rootClass,title.c_str(),style,
+                          (work.left+work.right-w)/2,(work.top+work.bottom-ht)/2,w,ht,nullptr,nullptr,instance_,this);
     if(!root_)return false;
-    auto pane=[&](const wchar_t* cls){
-        return CreateWindowExW(WS_EX_NOACTIVATE,cls,L"",WS_CHILD|WS_CLIPSIBLINGS,0,0,10,10,root_,nullptr,instance_,this);
+    disableSystemOutline(root_);impl_->initFonts(windowDpi(root_));
+    auto pane=[&](const wchar_t* cls,const wchar_t* name){
+        return CreateWindowExW(WS_EX_NOACTIVATE,cls,name,WS_CHILD|WS_CLIPSIBLINGS,0,0,10,10,root_,nullptr,instance_,this);
     };
-    video_=pane(videoClass);menu_=pane(panelClass);osd_=pane(panelClass);impl_->empty=pane(panelClass);impl_->toast=pane(panelClass);
-    if(!video_||!menu_||!osd_||!impl_->empty||!impl_->toast){destroy();return false;}
+    video_=pane(videoClass,L"视频");osd_=pane(panelClass,L"播放状态");impl_->empty=pane(panelClass,L"等待信号");
+    impl_->toast=pane(panelClass,L"操作提示");title_=pane(panelClass,L"标题栏");
+    // A child cannot extend past its parent's clip rectangle. A non-activating
+    // owned popup can, without adding a single row to the video/swap chain.
+    menu_=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,dockClass,L"悬浮功能栏",WS_POPUP,
+        0,0,10,10,root_,nullptr,instance_,this);
+    if(!video_||!menu_||!osd_||!title_||!impl_->empty||!impl_->toast){destroy();return false;}
     impl_->setupTips();
-    ShowWindow(video_,SW_SHOWNA);layout();impl_->updateVisibility();impl_->activity();
-    ShowWindow(root_,SW_SHOW);UpdateWindow(root_);SetTimer(root_,1,500,nullptr);return true;
+    ShowWindow(video_,SW_SHOWNA);layout();impl_->updateVisibility();
+    ShowWindow(root_,SW_SHOW);UpdateWindow(root_);
+    if(impl_->pointerInside()){GetCursorPos(&impl_->lastMouse);impl_->activity();}
+    SetTimer(root_,1,500,nullptr);return true;
 }
 void Window::layout(){
     if(!root_||!menu_)return;
@@ -430,19 +583,36 @@ void Window::layout(){
     const auto px=[&](int a){return impl_->px(a);};
     SetWindowPos(video_,HWND_BOTTOM,0,0,w,h,SWP_NOACTIVATE);
     int ow=std::max(1,std::min(w-px(24),px(680))), oh=px(58);
-    SetWindowPos(osd_,HWND_TOP,px(12),px(12),ow,oh,SWP_NOACTIVATE);
+    SetWindowPos(osd_,HWND_TOP,px(12),px(titleHeight+8),ow,oh,SWP_NOACTIVATE);
     roundRegion(osd_,ow,oh,px(13));
     int ew=std::max(1,std::min(w-px(18),px(440))), eh=std::min(h,px(142));
     SetWindowPos(impl_->empty,HWND_TOP,(w-ew)/2,std::max(0,(h-eh)/2-px(14)),ew,eh,SWP_NOACTIVATE);
     roundRegion(impl_->empty,ew,eh,px(18));
-    int dockW=px(10);for(int x:dockWidths)dockW+=px(x);
-    dockW=std::min(std::max(w-8,1),dockW);
-    int dockH=std::min(px(57),h);
-    SetWindowPos(menu_,HWND_TOP,(w-dockW)/2,std::max(0,h-dockH-px(16)),dockW,dockH,SWP_NOACTIVATE);
-    impl_->layoutDock();
+    SetWindowPos(title_,HWND_TOP,0,0,w,h,SWP_NOACTIVATE);
+    impl_->shapeShell(w,h);positionDock();
     int tw=std::max(1,std::min(w-px(18),px(580))), th=px(50);
     SetWindowPos(impl_->toast,HWND_TOP,(w-tw)/2,std::max(0,h-px(85)-th),tw,th,SWP_NOACTIVATE);
     roundRegion(impl_->toast,tw,th,px(13));
+}
+void Window::positionDock(){
+    if(!menu_||IsIconic(root_))return;
+    RECT v{};GetWindowRect(video_,&v);
+    int w=v.right-v.left,h=v.bottom-v.top;if(w<=0||h<=0)return;
+    auto px=[&](int a){return impl_->px(a);};
+    int dw=px(30);for(int x:dockWidths)dw+=px(x);
+    dw=std::min(std::max(w-px(12),1),dw);const int dh=std::min(px(57),h);
+    // In a normal window the pill's axis sits 8 DIP above the video edge.
+    // At a work-area/full-screen boundary pull it inward to keep it clickable.
+    int x=v.left+(w-dw)/2,y=v.bottom-px(8)-dh/2;
+    MONITORINFO mi{sizeof(mi)};
+    if(GetMonitorInfoW(MonitorFromWindow(root_,MONITOR_DEFAULTTONEAREST),&mi)){
+        auto r=fullscreen_?mi.rcMonitor:mi.rcWork;const int g=px(5);
+        x=std::clamp(x,int(r.left),std::max<int>(r.left,r.right-dw));
+        y=std::clamp(y,int(r.top),std::max<int>(r.top,r.bottom-dh-g));
+    }
+    RECT prev{};GetWindowRect(menu_,&prev);
+    SetWindowPos(menu_,nullptr,x,y,dw,dh,SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOOWNERZORDER);
+    if(prev.right-prev.left!=dw||prev.bottom-prev.top!=dh)impl_->layoutDock();
 }
 void Window::setOptions(const Options&o){
     options_=o;
@@ -453,12 +623,12 @@ void Window::setOptions(const Options&o){
 void Window::setStatus(const Status&s){
     bool audioChange=s.audioMessage!=status_.audioMessage;
     bool changedState=s.live!=status_.live || s.message!=status_.message;
-    bool changedDock=s.recording!=status_.recording || s.flowActive!=status_.flowActive || s.srActive!=status_.srActive;
+    bool changedDock=s.recording!=status_.recording || s.flowActive!=status_.flowActive || s.flowOverloaded!=status_.flowOverloaded || s.srActive!=status_.srActive;
     status_=s;
     if(!menu_)return;
     if(changedState){impl_->updateVisibility();InvalidateRect(impl_->empty,nullptr,FALSE);}
     if(changedDock)InvalidateRect(menu_,nullptr,FALSE);
-    if(s.live&&options_.showOsd)InvalidateRect(osd_,nullptr,FALSE);
+    if(menuVisible_&&s.live&&options_.showOsd)InvalidateRect(osd_,nullptr,FALSE);
     if(audioChange&&settings_)setText(impl_->ctrl(AudioState),s.audioMessage);
 }
 void Window::setDevices(const Devices& d){
@@ -474,44 +644,40 @@ void Window::setAudioEndpoints(const Devices& i,const Devices& o){
     fillList(impl_->ctrl(Output),o,options_.outputId,L"系统默认播放设备");
 }
 void Window::setAspect(double a){
-    const double next=std::isfinite(a)&&a>=.1&&a<=10?a:0;
-    if(std::abs(aspect_-next)<.0001)return;
-    aspect_=next;if(!root_||!aspect_||fullscreen_||IsZoomed(root_)||IsIconic(root_))return;
-    RECT wr{},cr{};GetWindowRect(root_,&wr);GetClientRect(root_,&cr);
-    MONITORINFO mi{};mi.cbSize=sizeof(mi);
-    if(!GetMonitorInfoW(MonitorFromWindow(root_,MONITOR_DEFAULTTONEAREST),&mi))return;
-    int frameW=(wr.right-wr.left)-cr.right,frameH=(wr.bottom-wr.top)-cr.bottom;
-    int maxW=mi.rcWork.right-mi.rcWork.left-frameW,maxH=mi.rcWork.bottom-mi.rcWork.top-frameH;
-    int h=std::max(1,std::min<int>({cr.bottom,maxH,(int)(maxW/aspect_)}));
-    int w=(int)std::lround(h*aspect_);w+=frameW;h+=frameH;
-    int x=std::max<int>(mi.rcWork.left,std::min<int>(wr.left,mi.rcWork.right-w));
-    int y=std::max<int>(mi.rcWork.top,std::min<int>(wr.top,mi.rcWork.bottom-h));
-    SetWindowPos(root_,nullptr,x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE);
+    // A detected crop / changed source is a renderer concern, never a request
+    // to resize the physical window. Only a user-initiated WM_SIZING reads this.
+    aspect_=std::isfinite(a)&&a>=.1&&a<=10?a:0;
 }
 void Window::presentMessage(const std::wstring&t){impl_->updateToast(t);}
 void Window::showMenu(bool show){
-    if(!menu_)return;
+    if(!menu_||menuVisible_==show)return;
     menuVisible_=show;
-    if(show!=bool(IsWindowVisible(menu_)))ShowWindow(menu_,show?SW_SHOWNA:SW_HIDE);
+    ShowWindow(menu_,show?SW_SHOWNOACTIVATE:SW_HIDE);
+    ShowWindow(title_,show?SW_SHOWNOACTIVATE:SW_HIDE);
+    if(!show){
+        impl_->hover=impl_->captionHover=-1;
+        if(impl_->tooltip)SendMessageW(impl_->tooltip,TTM_POP,0,0);
+    }
+    impl_->updateVisibility();
 }
 void Window::openSettings(){
     if(!settings_)impl_->createSettings();
     if(!settings_)return;
     impl_->syncForm();ShowWindow(settings_,SW_SHOW);SetForegroundWindow(settings_);SetFocus(impl_->ctrl(TabDev+impl_->page));
-    notify(Action::OpenSettings); 
+    notify(Action::OpenSettings);
 }
 void Window::setFullscreen(bool e){
     if(!root_||e==fullscreen_)return;
     fullscreen_=e;
     if(e){
-        GetWindowRect(root_,&restoreRect_);restoreStyle_=GetWindowLongW(root_,GWL_STYLE);restoreExStyle_=GetWindowLongW(root_,GWL_EXSTYLE);
-        SetWindowLongW(root_,GWL_STYLE,WS_POPUP|WS_VISIBLE|WS_CLIPCHILDREN);SetWindowLongW(root_,GWL_EXSTYLE,WS_EX_APPWINDOW);
-        MONITORINFO mi{};mi.cbSize=sizeof(mi);GetMonitorInfoW(MonitorFromWindow(root_,MONITOR_DEFAULTTONEAREST),&mi);
+        GetWindowPlacement(root_,&restorePlacement_);
+        MONITORINFO mi{sizeof(mi)};GetMonitorInfoW(MonitorFromWindow(root_,MONITOR_DEFAULTTONEAREST),&mi);
+        if(IsZoomed(root_))ShowWindow(root_,SW_RESTORE);
         auto& r=mi.rcMonitor;SetWindowPos(root_,HWND_TOP,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_FRAMECHANGED|SWP_SHOWWINDOW);
     } else {
-        SetWindowLongW(root_,GWL_STYLE,restoreStyle_);SetWindowLongW(root_,GWL_EXSTYLE,restoreExStyle_);
-        auto& r=restoreRect_;SetWindowPos(root_,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_FRAMECHANGED|SWP_SHOWWINDOW|SWP_NOZORDER);
+        SetWindowPlacement(root_,&restorePlacement_);
     }
+    layout();InvalidateRect(title_,nullptr,FALSE);
 }
 void Window::destroy(){
     if(!root_)return;
@@ -537,13 +703,38 @@ LRESULT CALLBACK Window::rootProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     if(!self)return DefWindowProcW(h,msg,wp,lp);
     auto& i=*self->impl_;
     switch(msg){
-    case WM_SIZE:self->layout();break;
-    case WM_MOUSEMOVE:i.activity();break;
+    case WM_NCCALCSIZE:return 0;
+    case WM_NCPAINT:return 0;
+    case WM_NCACTIVATE:return TRUE;
+    case WM_NCHITTEST:{
+        POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};int edge=i.edgeAt(p);
+        if(edge!=HTCLIENT)return edge;
+        ScreenToClient(h,&p);
+        if(self->menuVisible_&&!self->fullscreen_&&p.y>=0&&p.y<i.px(titleHeight)&&i.captionAt(p)<0)return HTCAPTION;
+        return HTCLIENT;
+    }
+    case WM_SIZE:if(wp==SIZE_MINIMIZED)self->showMenu(false);else self->layout();break;
+    case WM_MOVE:self->positionDock();break;
+    case WM_DPICHANGED:{
+        i.initFonts(HIWORD(wp));RECT r=*(RECT*)lp;
+        if(self->fullscreen_){
+            MONITORINFO mi{sizeof(mi)};
+            if(GetMonitorInfoW(MonitorFromRect(&r,MONITOR_DEFAULTTONEAREST),&mi))r=mi.rcMonitor;
+        }
+        SetWindowPos(h,nullptr,r.left,r.top,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
+        self->layout();return 0;
+    }
+    case WM_NCMOUSEMOVE:i.pointerMove(h,lp,true);break;
+    case WM_MOUSEMOVE:i.pointerMove(h,lp);break;
+    case WM_NCMOUSELEAVE:case WM_MOUSELEAVE:i.checkLeave();break;
     case WM_TIMER:
         if(wp!=1)break;
         {
             ULONGLONG now=GetTickCount64();
-            if(now-i.lastActivity>2900)self->showMenu(false);
+            if(self->menuVisible_){
+                if(!i.pointerInside())i.checkLeave();
+                else if(now-i.lastActivity>=idleMs)self->showMenu(false);
+            }
             if(i.expireToast && now>=i.expireToast){ShowWindow(i.toast,SW_HIDE);i.expireToast=0;}
             self->notify(Action::Tick);
         }
@@ -563,7 +754,13 @@ LRESULT CALLBACK Window::rootProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
             return TRUE;
         }break;
     case WM_GETMINMAXINFO:{
-        auto p=(MINMAXINFO*)lp;p->ptMinTrackSize={i.px(395),i.px(185)};return 0;
+        auto p=(MINMAXINFO*)lp;p->ptMinTrackSize={i.px(395),i.px(185)};
+        MONITORINFO mi{sizeof(mi)};
+        if(GetMonitorInfoW(MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST),&mi)){
+            p->ptMaxPosition={mi.rcWork.left-mi.rcMonitor.left,mi.rcWork.top-mi.rcMonitor.top};
+            p->ptMaxSize={mi.rcWork.right-mi.rcWork.left,mi.rcWork.bottom-mi.rcWork.top};
+        }
+        return 0;
     }
     case WM_KEYDOWN:
         if(!(lp&(1L<<30))){
@@ -574,7 +771,7 @@ LRESULT CALLBACK Window::rootProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
         break;
     case WM_CLOSE:self->notify(Action::Close);if(IsWindow(h))DestroyWindow(h);return 0;
     case WM_DESTROY:PostQuitMessage(0);return 0;
-    case WM_NCDESTROY:self->root_=self->video_=self->menu_=self->osd_=self->settings_=nullptr;break;
+    case WM_NCDESTROY:self->root_=self->video_=self->menu_=self->osd_=self->title_=self->settings_=nullptr;break;
     }
     return DefWindowProcW(h,msg,wp,lp);
 }
@@ -584,6 +781,15 @@ LRESULT CALLBACK Window::panelProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     if(!self)return DefWindowProcW(h,msg,wp,lp);
     auto& i=*self->impl_;
     switch(msg){
+    case WM_DPICHANGED:if(h==self->settings_){i.fitSettings(HIWORD(wp),*(RECT*)lp,false);return 0;}break;
+    case WM_EXITSIZEMOVE:if(h==self->settings_){RECT r{};GetWindowRect(h,&r);i.fitSettings(windowDpi(h),r,false);}break;
+    case WM_MOUSEACTIVATE:if(h==self->menu_)return MA_NOACTIVATE;break;
+    case WM_NCHITTEST:
+        if(h==self->title_){
+            POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+            if(i.edgeAt(p)!=HTCLIENT)return HTTRANSPARENT;
+            ScreenToClient(h,&p);return i.captionAt(p)>=0?HTCLIENT:HTTRANSPARENT;
+        }break;
     case WM_PAINT:i.paint(h);return 0;
     case WM_ERASEBKGND:return 1;
     case WM_CTLCOLORSTATIC:case WM_CTLCOLORBTN:
@@ -592,14 +798,37 @@ LRESULT CALLBACK Window::panelProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
         if(h==self->settings_){if(LOWORD(wp)==IDCANCEL)i.command(Cancel,0);else if(LOWORD(wp)==IDOK)i.command(Apply,0);else i.command(LOWORD(wp),HIWORD(wp));return 0;}break;
     case WM_CLOSE:if(h==self->settings_){i.command(Cancel,0);return 0;}break;
     case WM_MOUSEMOVE:
-        if(h!=self->settings_)i.activity();
+        if(h!=self->settings_)i.pointerMove(h,lp);
         if(h==self->menu_){
             POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};int index=i.indexAt(p);
             if(i.hover!=index){i.hover=index;InvalidateRect(h,nullptr,FALSE);}
-            TRACKMOUSEEVENT t{sizeof(t),TME_LEAVE,h,0};TrackMouseEvent(&t);
+        }else if(h==self->title_){
+            int k=i.captionAt({GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});
+            if(k!=i.captionHover){i.captionHover=k;InvalidateRect(h,nullptr,FALSE);}
         }break;
-    case WM_MOUSELEAVE:if(h==self->menu_){i.hover=-1;InvalidateRect(h,nullptr,FALSE);}break;
+    case WM_MOUSELEAVE:
+        if(h==self->menu_||h==self->title_){i.hover=i.captionHover=-1;InvalidateRect(h,nullptr,FALSE);}
+        if(h!=self->settings_)i.checkLeave();
+        break;
+    case WM_LBUTTONDOWN:
+        if(h==self->title_){
+            i.captionPressed=i.captionAt({GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});
+            if(i.captionPressed>=0){SetCapture(h);i.activity();}
+            return 0;
+        }break;
+    case WM_CAPTURECHANGED:if(h==self->title_)i.captionPressed=-1;break;
     case WM_LBUTTONUP:
+        if(h==self->title_){
+            int k=i.captionPressed;i.captionPressed=-1;
+            if(GetCapture()==h)ReleaseCapture();
+            if(k>=0&&k==i.captionAt({GET_X_LPARAM(lp),GET_Y_LPARAM(lp)})){
+                if(k==0)ShowWindow(self->root_,SW_MINIMIZE);
+                else if(k==2)PostMessageW(self->root_,WM_CLOSE,0,0);
+                else if(self->fullscreen_)i.command(Full,0);
+                else ShowWindow(self->root_,IsZoomed(self->root_)?SW_RESTORE:SW_MAXIMIZE);
+            }
+            return 0;
+        }
         if(h==self->menu_){
             int index=i.indexAt({GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});
             if(index>=0)i.command(dockIds[index],0);
@@ -613,7 +842,13 @@ LRESULT CALLBACK Window::videoProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     auto self=reinterpret_cast<Window*>(GetWindowLongPtrW(h,GWLP_USERDATA));
     if(msg==WM_NCCREATE){self=(Window*)((CREATESTRUCTW*)lp)->lpCreateParams;SetWindowLongPtrW(h,GWLP_USERDATA,(LONG_PTR)self);}
     if(self){
-        if(msg==WM_MOUSEMOVE){self->impl_->activity();return 0;}
+        if(msg==WM_NCHITTEST){
+            // Let the root return the real edge or caption code; video is a
+            // child HWND, so returning HTCAPTION here would move the surface!
+            if(SendMessageW(self->root_,WM_NCHITTEST,wp,lp)!=HTCLIENT)return HTTRANSPARENT;
+        }
+        if(msg==WM_MOUSEMOVE){self->impl_->pointerMove(h,lp);return 0;}
+        if(msg==WM_MOUSELEAVE){self->impl_->checkLeave();return 0;}
         if(msg==WM_LBUTTONDBLCLK){self->impl_->command(Full,0);return 0;}
         if(msg==WM_LBUTTONDOWN){SetFocus(self->root_);self->impl_->activity();return 0;}
     }

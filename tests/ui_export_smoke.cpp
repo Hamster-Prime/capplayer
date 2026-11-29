@@ -33,26 +33,67 @@ static void ui(){
     w.setCallback([&](capui::Action a,const capui::Options&){last=a;});
     expect(w.create(GetModuleHandleW(nullptr)),"Create window");
     expect(IsWindowVisible(w.videoHost()),"Video surface visible");
-    w.setAspect(4./3.);RECT cr{};GetClientRect(w.videoHost(),&cr);
-    expect(std::abs(cr.right-(4./3.)*cr.bottom)<1,"Display aspect");
+    auto bounds=[](HWND h){RECT r{};GetWindowRect(h,&r);return r;};
+    auto surface=bounds(w.videoHost()),outer=bounds(w.hwnd());
+    expect(EqualRect(&surface,&outer),"Borderless video fills whole window");
+    expect(!(GetWindowLongW(w.hwnd(),GWL_STYLE)&WS_CAPTION),"No native caption");
+    w.setAspect(16./9.);w.setAspect(4./3.);
+    RECT stable=bounds(w.hwnd());expect(EqualRect(&stable,&outer),"Crop / aspect changes never resize the window");
+    RECT drag{0,0,800,540};SendMessageW(w.hwnd(),WM_SIZING,WMSZ_RIGHT,(LPARAM)&drag);
+    expect(drag.bottom==600&&drag.right==800,"Aspect constraint applies to user drags only");
+
+    HRGN shape=CreateRectRgn(0,0,0,0);
+    expect(GetWindowRgn(w.hwnd(),shape)!=ERROR&&!PtInRegion(shape,0,0)&&PtInRegion(shape,30,30),"Rounded window corners");
     w.setFullscreen(true);expect(w.fullscreen(),"Fullscreen");
+    expect(GetWindowRgn(w.hwnd(),shape)==ERROR,"Fullscreen has no corner cutouts");
+    MONITORINFO monitor{sizeof(monitor)};GetMonitorInfoW(MonitorFromWindow(w.hwnd(),MONITOR_DEFAULTTONEAREST),&monitor);
+    RECT suggested=outer;SendMessageW(w.hwnd(),WM_DPICHANGED,MAKEWPARAM(144,144),(LPARAM)&suggested);
+    auto full=bounds(w.hwnd());expect(EqualRect(&full,&monitor.rcMonitor),"DPI change keeps fullscreen on the entire physical monitor");
+    SendMessageW(w.hwnd(),WM_DPICHANGED,MAKEWPARAM(96,96),(LPARAM)&suggested);
     w.setFullscreen(false);expect(!w.fullscreen(),"Restore");
-    capui::Status s;s.live=true;w.setStatus(s);pump();
-    HWND dock=nullptr;
-    for(HWND h=GetWindow(w.hwnd(),GW_CHILD);h;h=GetWindow(h,GW_HWNDNEXT)){
-        RECT r{};GetClientRect(h,&r);if(!IsWindowVisible(h)||r.bottom>=100||r.right<100)continue;
-        POINT origin{};MapWindowPoints(h,w.hwnd(),&origin,1);if(origin.y>cr.bottom/2)dock=h;
-    }
-    expect(dock!=nullptr,"Visible bottom dock");
+    stable=bounds(w.hwnd());expect(EqualRect(&stable,&outer),"Restored window placement");
+    capui::Status s;s.live=true;w.setStatus(s);
+    POINT was{},here{100,100};GetCursorPos(&was);ClientToScreen(w.hwnd(),&here);
+    SetCursorPos(here.x,here.y);SendMessageW(w.videoHost(),WM_MOUSEMOVE,0,MAKELPARAM(100,100));pump();
+    HWND dock=FindWindowW(L"CapPlayer.Dock",L"悬浮功能栏");
+    HWND title=FindWindowExW(w.hwnd(),nullptr,L"CapPlayer.Overlay",L"标题栏");
+    HWND osd=FindWindowExW(w.hwnd(),nullptr,L"CapPlayer.Overlay",L"播放状态");
+    expect(dock&&GetWindow(dock,GW_OWNER)==w.hwnd()&&IsWindowVisible(dock),"Visible owned dock");
+    expect(title&&osd&&IsWindowVisible(title)&&IsWindowVisible(osd),"Hover title, border and OSD");
+    expect(GetWindowRgn(dock,shape)!=ERROR&&!PtInRegion(shape,3,3),"Pill-shaped dock");
+    MONITORINFO mi{sizeof(mi)};GetMonitorInfoW(MonitorFromWindow(w.hwnd(),MONITOR_DEFAULTTONEAREST),&mi);
+    RECT dr=bounds(dock);
+    expect(std::abs((dr.left+dr.right)-(outer.left+outer.right))<=2,"Horizontally centered dock");
+    if(outer.bottom+40<mi.rcWork.bottom)
+        expect(dr.top<outer.bottom&&dr.bottom>outer.bottom&&(dr.top+dr.bottom)/2<outer.bottom,"Pill straddles lower edge");
+    LPARAM titlePoint=MAKELPARAM(outer.left+100,outer.top+20);
+    expect(SendMessageW(w.hwnd(),WM_NCHITTEST,0,titlePoint)==HTCAPTION,"Hover title is draggable");
+    expect(SendMessageW(w.hwnd(),WM_NCHITTEST,0,MAKELPARAM(outer.left+2,outer.top+60))==HTLEFT,"Edge is resizable");
+    // Test a real idle timeout with the pointer still over the playing video.
     Sleep(3100);SendMessageW(w.hwnd(),WM_TIMER,1,0);
-    expect(!IsWindowVisible(dock),"Dock hides after inactivity");
-    SendMessageW(w.videoHost(),WM_MOUSEMOVE,0,MAKELPARAM(12,34));expect(IsWindowVisible(dock),"Dock wakes on movement");
-    SendMessageW(dock,WM_LBUTTONUP,0,MAKELPARAM(20,20));expect(last==capui::Action::Snapshot,"Screenshot action");
+    expect(!IsWindowVisible(dock)&&!IsWindowVisible(title)&&!IsWindowVisible(osd),"Idle hides all playback overlays");
+    SendMessageW(w.videoHost(),WM_MOUSEMOVE,0,MAKELPARAM(100,100));
+    expect(!IsWindowVisible(dock),"Synthetic move at stationary cursor does not reopen dock");
+    SetCursorPos(here.x+1,here.y);SendMessageW(w.videoHost(),WM_MOUSEMOVE,0,MAKELPARAM(101,100));
+    expect(IsWindowVisible(dock)&&IsWindowVisible(title),"Movement wakes overlays");
+    POINT middle{(dr.left+dr.right)/2,(dr.top+dr.bottom)/2};
+    SetCursorPos(middle.x,middle.y);SendMessageW(w.videoHost(),WM_MOUSELEAVE,0,0);
+    expect(IsWindowVisible(dock),"Crossing to owned dock does not hide it");
+    SendMessageW(dock,WM_LBUTTONUP,0,MAKELPARAM(30,20));expect(last==capui::Action::Snapshot,"Screenshot action");
+    if(outer.top>mi.rcWork.top+5){
+        SetCursorPos(outer.left+100,outer.top-4);SendMessageW(dock,WM_MOUSELEAVE,0,0);
+        expect(!IsWindowVisible(dock)&&!IsWindowVisible(title)&&!IsWindowVisible(osd),"Player leave hides overlays immediately");
+    }
+    DeleteObject(shape);SetCursorPos(was.x,was.y);
     SendMessageW(w.hwnd(),WM_KEYDOWN,'M',0);expect(w.options().mute,"Mute shortcut");
     SendMessageW(w.hwnd(),WM_KEYDOWN,VK_F2,0);pump();
     HWND form=FindWindowW(L"CapPlayer.Overlay",L"CapPlayer · 设置");expect(form&&IsWindowVisible(form),"Settings opened");
+    auto fr=bounds(form);SendMessageW(form,WM_DPICHANGED,MAKEWPARAM(144,144),(LPARAM)&fr);
+    HWND cancel=FindWindowExW(form,nullptr,L"BUTTON",L"取消");expect(cancel!=nullptr,"Cancel button");
+    auto footer=bounds(cancel);RECT client{};GetClientRect(form,&client);MapWindowPoints(form,nullptr,(POINT*)&client,2);
+    expect(footer.bottom<=client.bottom&&footer.right<=client.right,"Settings footer remains within client at higher DPI");
     SendMessageW(form,WM_CLOSE,0,0);expect(!IsWindowVisible(form),"Settings closed");
-    w.destroy();puts("PASS UI: ratio, fullscreen, idle dock, wake, capture action, mute, settings");
+    w.destroy();puts("PASS UI: borderless, rounded corners, stable HWND, hit tests, edge dock, leave/idle, fullscreen, actions");
 }
 static void png(){
     auto f=pattern();auto name=tempName(L".png");

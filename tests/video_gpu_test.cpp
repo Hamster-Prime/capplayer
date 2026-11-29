@@ -18,6 +18,23 @@ cap::Frame pattern(int offset){
     }
     return f;
 }
+// A full-frame, one-pixel-period colour chart.  Every channel has a
+// different diagonal/interleaved sequence so a dropped row, channel swap or
+// accidental linear filtering is visible in the readback rather than being
+// hidden by a black/white checkerboard's equal averages.
+cap::Frame highFrequency1920(){
+    constexpr int W=1920,H=1080;
+    cap::Frame f;f.width=W;f.height=H;f.pixels.resize(4ull*W*H);
+    for(int y=0;y<H;++y)for(int x=0;x<W;++x){
+        const int i=4*(x+W*y), parity=(x+y)&1, diagonal=(x+3*y)&3;
+        // Offsets per 256-pixel tile also distinguish distant rows/columns.
+        f.pixels[i+0]=uint8_t((17*x+29*y+parity*101+13+(x>>8))&255); // B
+        f.pixels[i+1]=uint8_t((53*x+11*y+parity*73+37+(y>>8))&255); // G
+        f.pixels[i+2]=uint8_t((3*x+97*y+(diagonal==0?131:7)+19)&255); // R
+        f.pixels[i+3]=255;
+    }
+    return f;
+}
 void ppm(const std::filesystem::path& dir,const std::string& stem,const cap::Frame& f){
     if(dir.empty())return;
     std::ofstream out(dir/(stem+".ppm"),std::ios::binary);
@@ -48,6 +65,51 @@ int main(int argc,char** argv){
         auto a=pattern(0),b=pattern(shift);
         gpu.upload(a);gpu.present(o,{},1,&out);
         if(!out||mse(*out,a)>1)throw std::runtime_error("direct path mismatch");
+        // Native output must be a true texel-for-pixel copy.  Include hard
+        // one-pixel transitions (where linear filtering would visibly blur)
+        // rather than relying only on the smooth synthetic pattern above.
+        cap::Frame edges;edges.width=w;edges.height=h;edges.pixels.resize(4*w*h);
+        for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+            auto i=4*(x+w*y); auto v=uint8_t(((x^y)&1)?255:0);
+            edges.pixels[i]=edges.pixels[i+1]=edges.pixels[i+2]=v;edges.pixels[i+3]=255;
+        }
+        gpu.upload(edges);o={};o.sr=2;
+        auto shown=gpu.present(o,{},1,&out);
+        if(!out||out->pixels!=edges.pixels||!shown.native1to1||shown.srActive)
+            throw std::runtime_error("native 1:1 texel mismatch");
+        // An odd letterbox difference must not introduce a half-pixel shift.
+        // Even if the saved profile requested cover and a crop, original view
+        // exposes the whole input in an integer-aligned viewport.
+        SetWindowPos(window,nullptr,0,0,w+9,h,SWP_NOMOVE|SWP_NOZORDER);
+        o.original=o.cover=true;
+        shown=gpu.present(o,{2,3,2,3},1,&out);
+        if(!out||!shown.native1to1||shown.srActive||shown.viewWidth!=w||shown.viewHeight!=h)
+            throw std::runtime_error("original view used cover/crop");
+        for(int y=0;y<h;++y)for(int x=0;x<w+9;++x){
+            auto want=x>=4&&x<w+4?edges.pixels[4*(x-4+y*w)]:0;
+            if(out->pixels[4*(x+y*(w+9))]!=want)throw std::runtime_error("unaligned native viewport");
+        }
+        std::puts("native/original: exact checkerboard and odd letterbox pass");
+        {
+            auto hd=highFrequency1920();
+            if(!SetWindowPos(window,nullptr,0,0,hd.width,hd.height,SWP_NOMOVE|SWP_NOZORDER))
+                throw std::runtime_error("failed to resize 1080p test window");
+            gpu.upload(hd);o={};
+            shown=gpu.present(o,{},1,&out);
+            if(!out||out->width!=hd.width||out->height!=hd.height||
+               out->pixels.size()!=hd.pixels.size()||shown.viewWidth!=hd.width||
+               shown.viewHeight!=hd.height||!shown.native1to1||shown.srActive)
+                throw std::runtime_error("1920x1080 1:1 readback size/mode mismatch");
+            for(size_t i=0;i<hd.pixels.size();++i){
+                if(out->pixels[i]==hd.pixels[i])continue;
+                std::fprintf(stderr,"native mismatch at (%d,%d), %c: %d instead of %d\n",
+                    int(i/4%hd.width),int(i/4/hd.width),"BGRA"[i%4],out->pixels[i],hd.pixels[i]);
+                throw std::runtime_error("1920x1080 full-frame colour mismatch");
+            }
+            std::puts("1920x1080 full-frame colour: all 2,073,600 BGRA pixels match exactly");
+        }
+        SetWindowPos(window,nullptr,0,0,w,h,SWP_NOMOVE|SWP_NOZORDER);
+        o={};gpu.upload(a);
         gpu.upload(b);o.targetFps=120;
         for(int i:{1,2,3}){
             double t=.25*i;auto gt=pattern(shift*i/4);auto fade=a;
@@ -58,11 +120,59 @@ int main(int argc,char** argv){
             ppm(dir,"phase-"+std::to_string(i),*out);
             if(actual>=baseline)throw std::runtime_error("motion-warp did not improve known translation");
         }
+        // A fixed overlay over the translating texture must remain fixed:
+        // a block motion vector inferred from the background cannot drag
+        // static HUD pixels away/back over each pair. Exercise THREE pairs.
+        auto overlaid=[](int offset){
+            auto f=pattern(offset);
+            for(int y=44;y<58;++y)for(int x=65;x<116;++x){
+                int i=4*(y*w+x),v=(x%5<2||y%4<2)?225:22;
+                f.pixels[i]=f.pixels[i+1]=f.pixels[i+2]=(uint8_t)v;
+            }
+            return f;
+        };
+        gpu.clearHistory();
+        gpu.upload(overlaid(0));
+        for(int k=1;k<=3;++k){
+            auto next=overlaid(k*shift);gpu.upload(next);
+            for(double t:{.25,.5,.75}){
+                gpu.present(o,{},t,&out);
+                for(int y=45;y<55;++y)for(int x=67;x<113;++x){
+                    auto i=4*(w*y+x);
+                    if(std::abs(int(out->pixels[i])-int(next.pixels[i]))>1)
+                        throw std::runtime_error("stationary overlay displaced during interpolation");
+                }
+            }
+        }
+        std::puts("stationary HUD over moving background: pass");
+        gpu.upload(b); // restore the image used by the SR reference below
         o.targetFps=0;
         SetWindowPos(window,nullptr,0,0,w*2,h*2,SWP_NOMOVE|SWP_NOZORDER);
         gpu.present(o,{},1,&out);auto off=out;ppm(dir,"off",*out);
         o.sr=2;gpu.present(o,{},1,&out);ppm(dir,"sr",*out);
         if(mse(*out,*off)<.01)throw std::runtime_error("SR has no effect");
+        // Non-integral shrink: compare every output pixel with the analytic
+        // area of the input checkerboard it covers, not just the mean (which
+        // is also ~128 for a badly aliased alternating black/white output).
+        const int dw=80,dh=45;
+        SetWindowPos(window,nullptr,0,0,dw,dh,SWP_NOMOVE|SWP_NOZORDER);
+        o.sr=2;o.integerScale=true;gpu.upload(edges);
+        shown=gpu.present(o,{},1,&out);
+        if(!out||out->width!=dw||out->height!=dh||shown.native1to1||shown.srActive)
+            throw std::runtime_error("downscale running super resolution or wrong viewport");
+        int worst=0;
+        for(int y=0;y<dh;++y)for(int x=0;x<dw;++x){
+            double x0=double(x*w)/dw,x1=double((x+1)*w)/dw;
+            double y0=double(y*h)/dh,y1=double((y+1)*h)/dh,sum=0.;
+            for(int j=int(y0);j<std::ceil(y1);++j)for(int i=int(x0);i<std::ceil(x1);++i)
+                if((i^j)&1)sum+=255.*(std::min(x1,i+1.)-std::max(x0,double(i)))*
+                                     (std::min(y1,j+1.)-std::max(y0,double(j)));
+            int expected=int(std::lround(sum/((x1-x0)*(y1-y0))));
+            worst=std::max(worst,std::abs(int(out->pixels[4*(x+y*dw)])-expected));
+        }
+        std::printf("fractional checkerboard reduction: max absolute error = %d / 255\n",worst);
+        if(worst>1)throw std::runtime_error("downscale disagrees with area reference");
+        o.integerScale=false;
         if(argc>2) {
             // Optional UI chart from tests/sr_reference.py --ppm INPUT.ppm
             std::ifstream in(argv[2],std::ios::binary);

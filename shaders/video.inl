@@ -64,6 +64,17 @@ float4 synthPS(float4 pos:SV_Position):SV_Target {
     float2 uv=pos.xy*size.xy;
     float t=phase.x;
     float4 v=M.SampleLevel(lin,uv,0);
+    float3 realA=A.SampleLevel(lin,uv,0).rgb,realB=B.SampleLevel(lin,uv,0).rgb;
+    // Preserve a stationary HUD patch even if the surrounding 12px grid is
+    // moving. Check a neighbourhood, not a single coincident pixel on a pan.
+    float3 pixelDelta=abs(realA-realB);
+    if(max(max(pixelDelta.r,pixelDelta.g),pixelDelta.b)<1./255.){
+        float2 dx=float2(2.*size.x,0),dy=float2(0,2.*size.y);
+        float3 nearDelta=abs(A.SampleLevel(lin,uv+dx,0).rgb-B.SampleLevel(lin,uv+dx,0).rgb)
+                        +abs(A.SampleLevel(lin,uv+dy,0).rgb-B.SampleLevel(lin,uv+dy,0).rgb);
+        if(max(max(nearDelta.r,nearDelta.g),nearDelta.b)<1./255.)
+            return float4(lerp(realA,realB,t),1);
+    }
     float2 va=M.SampleLevel(lin,uv-t*v.xy*size.xy,0).xy;
     float2 vb=M.SampleLevel(lin,uv-(1-t)*v.zw*size.xy,0).zw;
     float2 pa=uv-t*va*size.xy,pb=uv-(1-t)*vb*size.xy;
@@ -73,9 +84,15 @@ float4 synthPS(float4 pos:SV_Position):SV_Target {
     float eb=abs(luminance(cb)-luminance(A.SampleLevel(lin,mb,0).rgb));
     float qa=saturate(length(va+M.SampleLevel(lin,ma,0).zw)/16.);
     float qb=saturate(length(vb+M.SampleLevel(lin,mb,0).xy)/16.);
-    // Exact endpoints are presented from the real frame textures. For extreme
-    // discontinuities avoid feeding a cross-fade of unrelated shots downstream.
-    float blend=flowFuse(t,ea,eb,qa,qb);
+    // Keep the learned blend continuous to the exact real endpoints.
+    float blend=saturate(t+4.*t*(1.-t)*(flowFuse(t,ea,eb,qa,qb)-t));
+    // When neither direction reprojects well (occlusion, repeated texture),
+    // reduce the displacement itself; changing only the blend weight leaves
+    // an unreliable block wobbling between two already-warped locations.
+    float qualityA=(1.-smoothstep(.045,.18,ea))*(1.-smoothstep(.12,.55,qa));
+    float qualityB=(1.-smoothstep(.045,.18,eb))*(1.-smoothstep(.12,.55,qb));
+    ca=lerp(realA,ca,qualityA);
+    cb=lerp(realB,cb,qualityB);
     return float4(lerp(ca,cb,blend),1);
 }
 float4 resPS(float4 pos:SV_Position):SV_Target {

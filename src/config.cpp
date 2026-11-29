@@ -55,7 +55,12 @@ capui::Options Config::load(const std::wstring& id,std::wstring name)const{
 #define B(f) o.f=k.number(L## #f,o.f,0,1)!=0
 #define N(f,lo,hi) o.f=k.number(L## #f,o.f,lo,hi)
 #define F(f,lo,hi) o.f=k.number(L## #f,int(std::lround(o.f*1000)),lo,hi)/1000.f
-    B(showOsd);B(superResolution);B(frameGeneration);B(autoCrop);B(original);B(integerScale);B(cover);
+    B(showOsd);B(superResolution);B(frameGeneration);B(autoCrop);B(original);B(integerScale);
+    // 0.1.0 stored this field as "cover" while its default was true.  That
+    // could trim source content when the viewport had a different aspect.
+    // Never read that ambiguous legacy value: absence of
+    // the new opt-in key intentionally means false.
+    o.cover=k.number(L"AllowCoverCrop",0,0,1)!=0;
     B(exclusiveAudio);B(mute);B(leveling);B(nightMode);
     N(modeIndex,-1,2047);N(srQuality,1,2);N(targetFps,60,240);
     if(o.targetFps!=60&&o.targetFps!=120&&o.targetFps!=144&&o.targetFps!=240)o.targetFps=120;
@@ -75,7 +80,8 @@ bool Config::save(const capui::Options& o)const{
 #define P(f) ok=k.put(L## #f,o.f)&&ok
 #define F(f) ok=k.put(L## #f,int(std::lround(o.f*1000)))&&ok
     P(modeIndex);P(superResolution);P(srQuality);P(frameGeneration);P(targetFps);P(showOsd);
-    P(autoCrop);P(original);P(integerScale);P(cover);P(cropLeft);P(cropRight);P(cropTop);P(cropBottom);
+    P(autoCrop);P(original);P(integerScale);ok=k.put(L"AllowCoverCrop",o.cover?1:0)&&ok;
+    P(cropLeft);P(cropRight);P(cropTop);P(cropBottom);
     F(brightness);F(contrast);F(gamma);P(inputId);P(outputId);P(exclusiveAudio);P(mute);
     P(leveling);P(nightMode);F(volume);P(audioDelayMs);
 #undef P

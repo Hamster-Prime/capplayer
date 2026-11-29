@@ -12,6 +12,11 @@ public:
     void upload(const Frame& frame);
     void clearHistory();
     bool pair() const;
-    void present(const VideoOptions& opt,Crop crop,double fraction, FramePtr* copy);
+    struct PresentInfo {
+        double viewWidth=0, viewHeight=0;
+        bool native1to1=false;
+        bool srActive=false;
+    };
+    PresentInfo present(const VideoOptions& opt,Crop crop,double fraction, FramePtr* copy);
 };
 }

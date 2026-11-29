@@ -20,6 +20,14 @@ using capui::Action;
 using capui::Options;
 using Devices=std::vector<std::pair<std::wstring,std::wstring>>;
 
+const wchar_t* scanLabel(cap::Scan scan){
+    switch(scan){
+        case cap::Scan::Progressive:return L" 逐行";
+        case cap::Scan::Interlaced:return L" 隔行";
+        case cap::Scan::Mixed:return L" 混合扫描";
+        default:return L""; // Many capture drivers do not report scan type.
+    }
+}
 int deviceRank(std::wstring name){
     std::transform(name.begin(),name.end(),name.begin(),::towlower);
     for(auto s:{L"capture",L"采集",L"hdmi",L"game",L"elgato",L"avermedia",L"ezcap",L"gc55",L"cam link"})
@@ -209,7 +217,7 @@ class Application {
                 std::vector<std::pair<int,std::wstring>> entries;
                 for(const auto& m:modes){
                     wchar_t fmt[100];swprintf(fmt,100,L"%d × %d  ·  %.2f fps  ·  %ls",m.width,m.height,m.fps,m.format.c_str());
-                    entries.emplace_back(m.index,fmt);
+                    entries.emplace_back(m.index,std::wstring(fmt)+scanLabel(m.scan));
                 }
                 ui.setModes(entries);gotModes=true;
             }
@@ -226,10 +234,21 @@ class Application {
         if(std::abs(delay-extraDelay)>=1||(delay==0&&extraDelay!=0)){extraDelay=delay;configureAudio();}
         capui::Status s;s.live=v.live;s.sourceFps=v.sourceFps;s.presentFps=v.presentFps;
         s.videoDelayMs=std::max(0.,v.frameAgeMs);s.srActive=v.srActive&&v.live;s.flowActive=v.flowActive&&v.live;
-        s.deviceName=v.deviceName;s.recording=recorder.active();s.mode=std::to_wstring(v.width)+L"×"+std::to_wstring(v.height);
+        s.flowOverloaded=v.live&&v.flowOverloaded;
+        s.deviceName=v.deviceName;s.recording=recorder.active();
+        s.mode=std::to_wstring(v.width)+L"×"+std::to_wstring(v.height)+scanLabel(v.inputScan);
+        if(v.viewWidth>0 && v.viewHeight>0){
+            s.mode+=L" → "+std::to_wstring(v.viewWidth)+L"×"+std::to_wstring(v.viewHeight);
+            if(v.native1to1)s.mode+=L" (1:1)";
+        }
         s.algorithm=s.srActive?L"EdgeNet 2×":L"";
+        if(options.superResolution&&!s.srActive&&v.viewWidth>0&&
+           v.viewWidth<=v.cropWidth&&v.viewHeight<=v.cropHeight)s.algorithm=L"未放大，超分旁路";
         if(s.flowActive){if(!s.algorithm.empty())s.algorithm+=L" + ";s.algorithm+=L"块匹配光流 / FlowFuse";}
-        else if(options.frameGeneration){if(!s.algorithm.empty())s.algorithm+=L" · ";s.algorithm+=L"补帧待帧对";}
+        else if(options.frameGeneration){
+            if(!s.algorithm.empty())s.algorithm+=L" · ";
+            s.algorithm+=v.flowOverloaded?L"补帧过载，已停用（可重新开启）":L"补帧待帧对";
+        }
         if(s.algorithm.empty())s.algorithm=L"无超分 / 无补帧";
         s.message=v.status.empty()?L"未找到可用信号。插入采集卡，或按 F2 选择设备。":v.status;
         s.audioMessage=audioText.empty()?a.message:audioText;
@@ -278,7 +297,20 @@ public:
 };
 }
 int WINAPI wWinMain(HINSTANCE h,HINSTANCE,PWSTR,int){
-    SetProcessDPIAware();
+    // A system-DPI-aware window gets bitmap-scaled when moved to a monitor
+    // with a different DPI: a nominal 1080p swap chain no longer maps 1:1.
+    // Select the context before creating ANY window, including COM/MF HWNDs.
+    auto setDpi=reinterpret_cast<decltype(&SetProcessDpiAwarenessContext)>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"),"SetProcessDpiAwarenessContext"));
+    if(!setDpi || (!setDpi(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) &&
+                   !setDpi(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE))){
+        // Per-monitor v1 on earlier Windows 10 builds.
+        HMODULE shcore=LoadLibraryExW(L"shcore.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+        using SetAwareness=HRESULT(WINAPI*)(int);
+        auto setV1=shcore?reinterpret_cast<SetAwareness>(GetProcAddress(shcore,"SetProcessDpiAwareness")):nullptr;
+        if(!setV1 || FAILED(setV1(2 /* PROCESS_PER_MONITOR_DPI_AWARE */)))SetProcessDPIAware();
+        if(shcore)FreeLibrary(shcore);
+    }
     HRESULT co=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE);
     if(FAILED(co))return 2;
     HRESULT mf=MFStartup(MF_VERSION,MFSTARTUP_FULL);

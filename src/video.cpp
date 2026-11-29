@@ -2,6 +2,7 @@
 #define NOMINMAX
 #endif
 #include "video.h"
+#include "flow_timing.h"
 #include "video_gpu.h"
 #include "video_win.h"
 #include <mfapi.h>
@@ -80,14 +81,23 @@ std::vector<Mode> allModes(IMFSourceReader* r){
         if(sub==MFVideoFormat_RGB32)fmt=L"RGB32";
         else if(sub==MFVideoFormat_RGB24)fmt=L"RGB24";
         else for(int b=0;b<4;++b){auto c=(sub.Data1>>(b*8))&255;fmt+=wchar_t(c>=32&&c<127?c:'?');}
-        modes.push_back({int(i),int(w),int(h),den?double(num)/den:0,fmt});
+        Scan scan=Scan::Unknown;
+        switch(MFGetAttributeUINT32(mt.get(),MF_MT_INTERLACE_MODE,MFVideoInterlace_Unknown)){
+        case MFVideoInterlace_Progressive: scan=Scan::Progressive;break;
+        case MFVideoInterlace_FieldInterleavedUpperFirst:case MFVideoInterlace_FieldInterleavedLowerFirst:
+        case MFVideoInterlace_FieldSingleUpper:case MFVideoInterlace_FieldSingleLower:
+            scan=Scan::Interlaced;break;
+        case MFVideoInterlace_MixedInterlaceOrProgressive:scan=Scan::Mixed;break;
+        }
+        modes.push_back({int(i),int(w),int(h),den?double(num)/den:0,fmt,scan});
     }
     return modes;
 }
 double score(const Mode& m){
     double size=double(m.width)*m.height;
     return std::min(m.fps,60.)*1e5 + std::min(size,1920.*1080)-std::max(0.,size-1920.*1080)*.25+
-           ((m.format==L"NV12"||m.format==L"YUY2")?1e4:0);
+           ((m.format==L"NV12"||m.format==L"YUY2")?1e4:0)+
+           (m.scan==Scan::Progressive?2e4:0);
 }
 struct Async final:IMFSourceReaderCallback{
     std::atomic<ULONG> refs{1};
@@ -129,6 +139,7 @@ FramePtr unpack(IMFSample* sample,Geometry g,LONGLONG ts){
     Ptr<IMF2DBuffer> buf2;
     buf->QueryInterface(IID_IMF2DBuffer,buf2.ppv());
     auto f=std::make_shared<Frame>();f->width=int(g.w);f->height=int(g.h);f->timestamp=ts;f->pixelAspect=g.par;
+    f->discontinuity=MFGetAttributeUINT32(sample,MFSampleExtension_Discontinuity,FALSE)!=FALSE;
     f->pixels.resize(size_t(g.w)*g.h*4);
     BYTE* top=nullptr; LONG stride=g.stride; bool planar=buf2&&SUCCEEDED(buf2->Lock2D(&top,&stride));
     if(!planar){
@@ -147,11 +158,7 @@ FramePtr unpack(IMFSample* sample,Geometry g,LONGLONG ts){
 // 30 Hz game in a 60 Hz HDMI stream. Confirm sparse matches by full comparison.
 bool same(const FramePtr& a,const FramePtr& b){
     if(!a||!b||a->width!=b->width||a->height!=b->height)return false;
-    auto n=a->pixels.size();
-    for(size_t i=0;i+3<n;i+=std::max<size_t>(4,(n/512)&~size_t(3))){
-        if(std::memcmp(a->pixels.data()+i,b->pixels.data()+i,3))return false;
-    }
-    return a->pixels==b->pixels;
+    return detail::sameBgrx(a->pixels.data(),b->pixels.data(),a->pixels.size());
 }
 }
 std::vector<Device> VideoPipeline::devices(){
@@ -223,7 +230,7 @@ void VideoPipeline::Impl::captureLoop(std::wstring id,int index){
             throw Failure{MF_E_INVALIDMEDIATYPE,L"返回的视频尺寸、帧率或像素比例与所选模式不符"};
         }
         Geometry g=geometry(reader.get());
-        {std::lock_guard<std::mutex> lk(m);info.deviceId=attr(dev.activate.get(),MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK);info.deviceName=attr(dev.activate.get(),MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME); info.sourceFps=choice->fps;info.status=L"等待 HDMI 信号";}
+        {std::lock_guard<std::mutex> lk(m);info.deviceId=attr(dev.activate.get(),MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK);info.deviceName=attr(dev.activate.get(),MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME); info.sourceFps=choice->fps;info.inputScan=choice->scan;info.status=L"等待 HDMI 信号";}
         Clock::time_point measured=Clock::now();int frames=0;bool pending=false;
         while(!quit){
             if(!pending){ok(reader->ReadSample(stream,0,nullptr,nullptr,nullptr,nullptr),L"读取采集信号失败");pending=true;}
@@ -280,10 +287,13 @@ void VideoPipeline::Impl::renderLoop(){
     try {
         detail::Gpu gpu(hwnd);RenderTimer timer;FramePtr previous;
         uint64_t seen=0,rev=~uint64_t(0);
-        detail::Crop stable{},candidate{};int repeats=0;
+        detail::AutoCrop borders;
         bool active=false,generatedRecently=false;int lastTarget=0,failedSr=0,failedFlow=0;
-        Clock::time_point lastGenerated{};
-        auto lastUnique=Clock::now(),deadline=lastUnique,measure=lastUnique,inspect=lastUnique;
+        detail::FlowClock flowClock;detail::FlowBudget budget;
+        auto wallMs=[](Clock::time_point t){return Ms(t.time_since_epoch()).count();};
+        int requestedTarget=0;bool overloaded=false;
+        FramePtr pending;Clock::time_point pendingStamp{},lastGenerated{};
+        auto lastUnique=Clock::now(),deadline=lastUnique,measure=lastUnique;
         double duration=0,directMs=0,extraMs=0;bool directMeasured=false;int presented=0; RECT lastRect{};
         while(!quit){
             FramePtr f;VideoOptions o;Clock::time_point stamp;bool changed,newFrame;
@@ -300,7 +310,7 @@ void VideoPipeline::Impl::renderLoop(){
             }
             if(!f){
                 if(take){take({});take={};}
-                previous={};active=false;gpu.clearHistory();continue;
+                previous={};pending={};active=false;flowClock.reset();gpu.clearHistory();continue;
             }
             auto now=Clock::now();RECT r{};GetClientRect(hwnd,&r);
             bool resized=r.right!=lastRect.right||r.bottom!=lastRect.bottom;lastRect=r;
@@ -308,62 +318,78 @@ void VideoPipeline::Impl::renderLoop(){
             if(o.targetFps!=failedFlow)failedFlow=0;
             if(failedSr)o.sr=0;
             if(failedFlow)o.targetFps=0;
+            if(o.targetFps!=requestedTarget){
+                requestedTarget=o.targetFps;budget={};overloaded=false;
+            }
+            if(overloaded)o.targetFps=0;
             if(o.targetFps!=lastTarget){
-                gpu.clearHistory();previous.reset();active=false;generatedRecently=false;lastTarget=o.targetFps;
+                gpu.clearHistory();previous.reset();pending.reset();flowClock.reset();active=false;generatedRecently=false;lastTarget=o.targetFps;
                 newFrame=true; // Show the latest real frame immediately on disable.
             }
-            bool duplicate=o.targetFps && newFrame && same(f,previous);
-            bool updated=newFrame&&!duplicate;
+            bool updated=newFrame;
+            if(o.targetFps){
+                // Only one pending unique frame (never a growing playback
+                // FIFO). Keep the timestamp of its FIRST copy in a 30-in-60
+                // transport. Do not evict the current GPU pair on early
+                // callback wakes: phase is evaluated on output ticks.
+                if(newFrame && (f->discontinuity || !same(f,pending?pending:previous))){
+                    pending=f;pendingStamp=stamp;
+                }
+                updated=pending && (!active || flowClock.mayAdvance(wallMs(now)));
+                if(updated){f=std::move(pending);stamp=pendingStamp;}
+                else {if(!previous)continue;f=previous;stamp=lastUnique;}
+            }
             if(updated){
-                double dt=previous?double(f->timestamp-previous->timestamp)/10000.:0;
-                if(dt<=0 && previous)dt=Ms(stamp-lastUnique).count();
-                bool valid=o.targetFps && previous && dt>1000./o.targetFps*1.13 && dt<=100 &&
-                           Ms(stamp-lastUnique).count()<150 && !sceneChange(*previous,*f);
-                if(!valid){active=false;gpu.clearHistory();}
+                double media=f->timestamp/10000.;
+                double prevMedia=previous?previous->timestamp/10000.:media;
+                double dt=media-prevMedia;
+                bool valid=previous && !f->discontinuity &&
+                           detail::usableFlowPair(dt,Ms(stamp-lastUnique).count(),o.targetFps,flowClock.period()) &&
+                           previous->pixelAspect==f->pixelAspect && !sceneChange(*previous,*f);
+                if(!valid){active=false;flowClock.reset();gpu.clearHistory();}
                 gpu.upload(*f);
                 if(valid&&gpu.pair()){
                     if(!active)deadline=now;
+                    flowClock.pair(prevMedia,media,wallMs(stamp));
                     active=true;duration=dt;
-                }
-                if(previous&&(previous->width!=f->width||previous->height!=f->height)){
-                    stable={};candidate={};repeats=0;
                 }
                 previous=f;lastUnique=stamp;
             }
-            if(o.autoCrop&&!o.original && newFrame && now>=inspect){
-                detail::Crop c;
-                if(detail::detectCrop(f->pixels.data(),f->width,f->height,c)){
-                    if(detail::similar(c,candidate))++repeats;
-                    else{candidate=c;repeats=1;}
-                    if(repeats>=3)stable=candidate;
-                }else repeats=0;
-                inspect=now+std::chrono::milliseconds(160);
-            }
+            borders.configure(o.autoCrop&&!o.original,f->width,f->height);
+            if(updated && o.autoCrop && !o.original)
+                borders.observe(f->pixels.data(),std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
             bool tick=active&&now>=deadline;
             if(!(take||changed||resized||tick||(!active&&updated)))continue;
-            auto crop=o.autoCrop?stable:detail::Crop{};
+            auto crop=borders.value();
             crop.l+=o.left;crop.t+=o.top;crop.r+=o.right;crop.b+=o.bottom;
             crop=detail::clampCrop(o.original?detail::Crop{}:crop,f->width,f->height);
-            double t=active?std::clamp(Ms(now-lastUnique).count()/duration,0.,1.):1.;
+            double t=active?flowClock.phase(wallMs(now)):1.;
             FramePtr image;
+            detail::Gpu::PresentInfo presentInfo{};
             auto submitted=Clock::now();
-            try { gpu.present(o,crop,t,take?&image:nullptr); }
+            try { presentInfo=gpu.present(o,crop,t,take?&image:nullptr); }
             catch(const std::exception& e) {
                 if(!o.sr&&!o.targetFps)throw;
                 // Preserve a working direct path if optional resources fail
                 // (e.g. a vendor shader/compiler error or allocation failure).
                 failedSr=o.sr;failedFlow=o.targetFps;o.sr=0;o.targetFps=0;
                 active=false;generatedRecently=false;t=1;
-                gpu.present(o,crop,t,take?&image:nullptr);
+                presentInfo=gpu.present(o,crop,t,take?&image:nullptr);
                 std::string why=e.what();std::lock_guard<std::mutex> lk(m);
                 info.status=L"增强失败，已切回直通："+std::wstring(why.begin(),why.end());
             }
-            auto after=Clock::now();++presented;
-            if(active&&t>.001&&t<.999&&r.right>0&&r.bottom>0){generatedRecently=true;lastGenerated=after;}
+            auto after=Clock::now();
+            const bool shown=presentInfo.viewWidth>0&&presentInfo.viewHeight>0;
+            if(shown)++presented;
+            if(shown&&active&&t>.001&&t<.999){generatedRecently=true;lastGenerated=after;}
             if(!active||Ms(after-lastGenerated).count()>200)generatedRecently=false;
-            if(!take&&!changed&&!resized) {
+            if(shown&&!take&&!changed&&!resized) {
                 double elapsed=std::min(100.,Ms(after-submitted).count());
-                if(!o.sr&&!active) {
+                // Base audio compensation on what was actually rendered, not
+                // merely on the requested SR flag. A native 1:1/downsized
+                // view intentionally bypasses EdgeNet; reporting its request
+                // as enhancement would delay audio when no extra work ran.
+                if(!presentInfo.srActive&&!active) {
                     directMs=directMeasured?.95*directMs+.05*elapsed:elapsed;
                     directMeasured=true;extraMs=0;
                 } else extraMs=.9*extraMs+.1*std::max(0.,elapsed-directMs);
@@ -374,16 +400,23 @@ void VideoPipeline::Impl::renderLoop(){
                 deadline+=step;
                 if(deadline<=after)deadline+=step*((after-deadline)/step+1);
             }
+            if(active && t>.001 && t<.999 && !take && !resized &&
+               budget.slow(Ms(after-now).count(),flowClock.period())){
+                overloaded=true;active=false;SetEvent(dirty); // immediate latest real frame next loop
+            }
             if(t>=1 && active && Ms(after-lastUnique).count()>duration*1.5)
                 active=false;
+            if(!active)flowClock.reset();
             {
                 std::lock_guard<std::mutex> lk(m);
-                info.srActive=o.sr>0 && r.right>0 && r.bottom>0;info.flowActive=active&&generatedRecently;info.holdMs=active?duration:0;
+                info.srActive=presentInfo.srActive;info.flowActive=active&&generatedRecently;info.holdMs=active?flowClock.period():0;info.flowOverloaded=overloaded;
                 info.cropWidth=f->width-crop.l-crop.r;info.cropHeight=f->height-crop.t-crop.b;
+                info.viewWidth=int(std::lround(presentInfo.viewWidth));info.viewHeight=int(std::lround(presentInfo.viewHeight));
+                info.native1to1=presentInfo.native1to1;
                 info.displayAspect=f->pixelAspect*info.cropWidth/info.cropHeight;
                 info.frameAgeMs=Ms(after-(o.targetFps?lastUnique:stamp)).count()+
                                 (active?(1.-t)*duration:0.);
-                info.enhancementMs=(o.sr||active)?extraMs:0;
+                info.enhancementMs=(presentInfo.srActive||active)?extraMs:0;
                 double elapsed=Ms(after-measure).count();
                 if(elapsed>=1000){info.presentFps=presented*1000./elapsed;measure=after;presented=0;}
             }
