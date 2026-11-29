@@ -17,6 +17,7 @@ public:
         bool native1to1=false;
         bool srActive=false, edgeAAActive=false;
     };
-    PresentInfo present(const VideoOptions& opt,Crop crop,double fraction, FramePtr* copy);
+    PresentInfo present(const VideoOptions& opt,Crop crop,double fraction, FramePtr* copy,
+                        const Frame* inferred=nullptr);
 };
 }

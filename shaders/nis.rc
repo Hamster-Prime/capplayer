@@ -1,0 +1,3 @@
+// Exact NVIDIA MIT sources. No local shader files needed at runtime.
+303 RCDATA "nis/NIS_Main.hlsl"
+304 RCDATA "nis/NIS_Scaler.h"

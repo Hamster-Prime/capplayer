@@ -145,6 +145,7 @@ static void ui(){
         }
         return false;
     };
+    expect(selectSr(capui::sr::Nis),"NVIDIA offers actual NIS backend");
     expect(selectSr(capui::sr::Dlss5Experiment),"NVIDIA has selectable DLSS 5 experiment");
     expect(FindWindowExW(form,nullptr,L"STATIC",L"DLSS 5 实验模式：本版未集成神经渲染运行库；不执行超分，不加载第三方 DLL。")!=nullptr,
         "Selecting experiment explains runtime unavailability");

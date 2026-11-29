@@ -33,9 +33,38 @@ public:
         }
         lo=a;hi=b;
     }
+    double preview(double wall) const {return running?std::clamp((desired(wall)-lo)/(hi-lo),0.,1.):1.;}
     double phase(double wall) {
         lastShown=std::clamp(std::max(lastShown,desired(wall)),lo,hi);
         return (lastShown-lo)/(hi-lo);
+    }
+};
+// Count distinct intermediate phases actually submitted per real pair.
+// Re-showing a held RIFE result is a Present, not another generated frame.
+class GeneratedPhases {
+    double last=0;
+public:
+    void newPair(){last=0;}
+    bool submit(double phase) {
+        if(!(phase>.001 && phase<.999 && phase>last))return false;
+        last=phase;return true;
+    }
+};
+// A RIFE result may miss its intended tick and playout then holds an
+// earlier picture from the same pair. This lag is *in addition to* the
+// nominal one-frame look-ahead. Low-pass it instead of chasing each hold
+// with a WASAPI delay change; reset immediately on direct mode/cuts.
+class RifePhaseLag {
+    double lag=0, lastMs=0;
+    bool sampled=false;
+public:
+    void reset(){sampled=false;lag=0;}
+    double value() const {return lag;}
+    void observe(double wallMs,double desired,double displayed,double duration) {
+        const double sample=duration*std::clamp(desired-displayed,0.,1.);
+        if(!sampled)lag=sample;
+        else lag+=(sample-lag)*(-std::expm1(-std::clamp(wallMs-lastMs,0.,1000.)/150.));
+        sampled=true;lastMs=wallMs;
     }
 };
 // If even a single intermediate repeatedly takes an entire real-frame

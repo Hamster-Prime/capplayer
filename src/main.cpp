@@ -129,7 +129,7 @@ class Application {
     }
     void configureVideo(){
         cap::VideoOptions v;
-        v.sr=capui::sr::backend(options.superResolution,options.srQuality);v.targetFps=options.frameGeneration?options.targetFps:0;
+        v.sr=capui::sr::backend(options.superResolution,options.srQuality);v.rife=options.rife;v.targetFps=options.frameGeneration?options.targetFps:0;
         v.autoCrop=options.autoCrop;v.original=options.original;v.cover=options.cover;v.integerScale=options.integerScale;
         v.edgeAA=options.edgeAA;
         v.left=options.cropLeft;v.right=options.cropRight;v.top=options.cropTop;v.bottom=options.cropBottom;
@@ -244,7 +244,7 @@ class Application {
         double delay=v.live?v.holdMs+v.enhancementMs:0;
         // Millisecond steps avoid gain/delay reconfiguration for sub-ms jitter.
         if(std::abs(delay-extraDelay)>=1||(delay==0&&extraDelay!=0)){extraDelay=delay;configureAudio();}
-        capui::Status s;s.live=v.live;s.sourceFps=v.sourceFps;s.presentFps=v.presentFps;
+        capui::Status s;s.live=v.live;s.sourceFps=v.sourceFps;s.presentFps=v.presentFps;s.generatedFps=v.generatedFps;
         s.videoDelayMs=std::max(0.,v.frameAgeMs);s.srActive=v.srActive&&v.live;s.flowActive=v.flowActive&&v.live;
         s.flowOverloaded=v.live&&v.flowOverloaded;
         s.deviceName=v.deviceName;s.recording=recorder.active();
@@ -254,26 +254,29 @@ class Application {
             s.mode+=L" → "+std::to_wstring(v.viewWidth)+L"×"+std::to_wstring(v.viewHeight);
             if(v.native1to1)s.mode+=L" (1:1)";
         }
-        if(s.srActive)s.algorithm=v.runningSr==3?L"AMD FSR 1.0 · EASU + RCAS":(v.runningSr==2?L"EdgeNet 2× · 质量":L"EdgeNet 2× · 均衡");
+        if(s.srActive)s.algorithm=v.runningSr==capui::sr::Nis?L"NVIDIA Image Scaling 1.0.3":v.runningSr==capui::sr::Fsr1?L"AMD FSR 1.0 · EASU + RCAS":(v.runningSr==2?L"EdgeNet 2× · 质量":L"EdgeNet 2× · 均衡");
         if(options.superResolution&&options.srQuality==capui::sr::Dlss5Experiment&&!s.srActive)
             s.algorithm=L"DLSS 5 实验 · 未接入，超分关闭";
         else if(options.superResolution&&!s.srActive&&v.viewWidth>0&&
            v.viewWidth<=v.cropWidth&&v.viewHeight<=v.cropHeight)s.algorithm=L"未放大，超分旁路";
-        if(s.flowActive){if(!s.algorithm.empty())s.algorithm+=L" + ";s.algorithm+=L"块匹配光流 / FlowFuse";}
+        if(s.flowActive){if(!s.algorithm.empty())s.algorithm+=L" + ";s.algorithm+=v.rifeActive?L"RIFE 4.26 / DirectML":L"块匹配光流 / FlowFuse";}
         else if(options.frameGeneration){
             if(!s.algorithm.empty())s.algorithm+=L" · ";
-            s.algorithm+=v.flowOverloaded?L"补帧过载，已停用（可重新开启）":L"补帧待帧对";
+            if(options.rife && !v.rifeError.empty())s.algorithm+=L"RIFE 不可用 · 补帧关闭";
+            else s.algorithm+=v.flowOverloaded?L"补帧过载，已停用（可重新开启）":L"补帧待帧对";
         }
         if(s.algorithm.empty())s.algorithm=L"无超分 / 无补帧";
         if(v.edgeAAActive)s.algorithm+=L" · 斜边平滑";
         s.message=v.status.empty()?L"未找到可用信号。插入采集卡，或按 F2 选择设备。":v.status;
+        if(v.live && options.frameGeneration && options.rife && !v.rifeError.empty())
+            s.message=L"RIFE 补帧失败，请检查离线组件或显卡。详情："+v.rifeError;
         s.audioMessage=audioText.empty()?a.message:audioText;
         if(a.running)s.audioMessage+=L" · 监听补偿 "+std::to_wstring(a.delayMs)+L" ms";
         if(v.displayAspect>0)ui.setAspect(v.displayAspect);
         ui.setStatus(s);
-        if(v.live&&v.status!=previousStatus&&v.status.find(L"失败")!=std::wstring::npos)
-            ui.presentMessage(v.status);
-        previousStatus=v.status;
+        if(v.live&&s.message!=previousStatus&&s.message.find(L"失败")!=std::wstring::npos)
+            ui.presentMessage(s.message);
+        previousStatus=s.message;
         auto note=recorder.takeNotice();if(!note.empty())ui.presentMessage(note);
         if(!v.live&&GetTickCount64()>=nextScan)scan(false);
     }

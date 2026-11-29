@@ -2,7 +2,11 @@
 #define NOMINMAX
 #endif
 #include "video.h"
+#include "sr_modes.h"
 #include "flow_timing.h"
+#include "flow_scene.h"
+#include "rife_backend.h"
+#include "rife_worker.h"
 #include "video_gpu.h"
 #include "video_win.h"
 #include <mfapi.h>
@@ -166,10 +170,10 @@ struct VideoPipeline::Impl{
     HWND hwnd;mutable std::mutex m;
     std::thread capture,render;std::atomic<bool> quit{true};
     VideoOptions opts;VideoStats info; FramePtr latest;Clock::time_point arrival;
-    uint64_t seq=0,revision=0;
+    uint64_t seq=0,revision=0,fgRevision=0;
     std::function<void(FramePtr)> rawCallback,shot;
     std::vector<Mode> cachedModes;
-    std::wstring renderError;
+    std::wstring renderError,enhancementError;
     HANDLE renderEnded=CreateEventW(nullptr,TRUE,TRUE,nullptr);
     HANDLE dirty=CreateEventW(nullptr,FALSE,FALSE,nullptr);
     explicit Impl(HWND h):hwnd(h){
@@ -265,32 +269,32 @@ struct RenderTimer{
 };
 bool sceneChange(const Frame& a,const Frame& b){
     if(a.width!=b.width||a.height!=b.height)return true;
-    int hist[16]{};int diff=0,n=0;
-    for(int y=0;y<a.height;y+=std::max(1,a.height/24))
-        for(int x=0;x<a.width;x+=std::max(1,a.width/32)){
-            size_t i=4ull*(y*a.width+x);
-            auto value=[&](const Frame& f){return (f.pixels[i]+2*f.pixels[i+1]+f.pixels[i+2])/4;};
-            int u=value(a),v=value(b);++hist[u/16];--hist[v/16];diff+=std::abs(u-v);++n;
-        }
-    int distance=0;for(int z:hist)distance+=std::abs(z);
-    return diff>42*n && distance>n*.52;
+    return detail::sceneCutBgrx(a.pixels.data(),b.pixels.data(),a.width,a.height);
 }
 }
 void VideoPipeline::Impl::renderLoop(){
     std::function<void(FramePtr)> take;
     try {
         detail::Gpu gpu(hwnd);RenderTimer timer;FramePtr previous;
-        uint64_t seen=0,rev=~uint64_t(0);
+        uint64_t seen=0,rev=~uint64_t(0),fgRev=0;
         detail::AutoCrop borders;
+        detail::RifeWorker<detail::RifeBackend,FramePtr> rife;
+        FramePtr pairA,inferred;
+        bool requestedRife=false,rifeEnabled=false,rifeReady=false,submittedPair=false,shownPair=false;
+        std::string rifeError,failedRifePresent;
+        int missedPairs=0;
+        double requestedPhase=0,inferredPhase=0;
+        Clock::time_point warmUntil{};
         bool active=false,generatedRecently=false,failedAA=false;int lastTarget=0,failedSr=0,failedFlow=0;
-        detail::FlowClock flowClock;detail::FlowBudget budget;
+        detail::FlowClock flowClock;detail::FlowBudget budget;detail::RifePhaseLag rifeLag;
+        detail::GeneratedPhases generatedPhases;int generated=0;
         auto wallMs=[](Clock::time_point t){return Ms(t.time_since_epoch()).count();};
         int requestedTarget=0;bool overloaded=false;
         FramePtr pending;Clock::time_point pendingStamp{},lastGenerated{};
         auto lastUnique=Clock::now(),deadline=lastUnique,measure=lastUnique;
         double duration=0,directMs=0,extraMs=0;bool directMeasured=false;int presented=0; RECT lastRect{};
         while(!quit){
-            FramePtr f;VideoOptions o;Clock::time_point stamp;bool changed,newFrame;
+            FramePtr f;VideoOptions o;Clock::time_point stamp;bool changed,newFrame,fgChanged;
             {
                 // Do not poll/present in a tight loop on a still source. A timed
                 // wake also catches resize while the source is paused.
@@ -300,11 +304,14 @@ void VideoPipeline::Impl::renderLoop(){
                 std::lock_guard<std::mutex> lk(m);
                 if(quit)break;
                 f=latest;stamp=arrival;o=opts;newFrame=seq!=seen;changed=rev!=revision;
+                fgChanged=fgRev!=fgRevision;fgRev=fgRevision;
                 seen=seq;rev=revision;take=std::move(shot);
             }
             if(!f){
                 if(take){take({});take={};}
-                previous={};pending={};active=false;flowClock.reset();gpu.clearHistory();continue;
+                previous={};pending={};pairA={};inferred={};active=false;
+                if(rifeEnabled){rife.enable(false);rifeEnabled=false;rifeReady=false;}
+                flowClock.reset();rifeLag.reset();gpu.clearHistory();continue;
             }
             auto now=Clock::now();RECT r{};GetClientRect(hwnd,&r);
             bool resized=r.right!=lastRect.right||r.bottom!=lastRect.bottom;lastRect=r;
@@ -313,13 +320,41 @@ void VideoPipeline::Impl::renderLoop(){
             if(o.sr!=failedSr)failedSr=0;
             if(o.targetFps!=failedFlow)failedFlow=0;
             if(failedSr)o.sr=0;
+            // Switching between RIFE and FlowFuse is a discontinuity even if
+            // the requested refresh rate stays unchanged.
+            bool modeChanged=requestedRife!=o.rife;
+            if(modeChanged||fgChanged){
+                failedFlow=0;failedRifePresent.clear();lastTarget=-1;
+                // A missing model or failed inference is sticky. Restart on an
+                // explicit FG setting change, including a rapid off/on pair
+                // coalesced into one render wake. Never retry on every frame.
+                if(rifeEnabled&&!rifeError.empty()){rife.enable(false);rifeEnabled=false;}
+            }
             if(failedFlow)o.targetFps=0;
-            if(o.targetFps!=requestedTarget){
+            requestedRife=o.rife;
+            if(fgChanged || modeChanged || o.targetFps!=requestedTarget){
                 requestedTarget=o.targetFps;budget={};overloaded=false;
             }
-            if(overloaded)o.targetFps=0;
+            bool useWorker=o.rife && o.targetFps && !overloaded;
+            if(useWorker!=rifeEnabled){rife.enable(useWorker);rifeEnabled=useWorker;}
+            // Passthrough does not create or poll an inference thread.
+            auto session=useWorker?rife.state():decltype(rife)::State{};
+            if(rifeReady!=session.ready){
+                rifeReady=session.ready;missedPairs=0;warmUntil=now+std::chrono::seconds(3);
+            }
+            if(overloaded || (o.rife && !rifeReady))o.targetFps=0;
+            if(!failedRifePresent.empty())session.error=failedRifePresent;
+            if(session.error!=rifeError){
+                rifeError=std::move(session.error);
+                int len=MultiByteToWideChar(CP_UTF8,0,rifeError.data(),int(rifeError.size()),nullptr,0);
+                std::wstring message(std::max(0,len),L'\0');
+                if(len>0)MultiByteToWideChar(CP_UTF8,0,rifeError.data(),int(rifeError.size()),message.data(),len);
+                std::lock_guard<std::mutex> lk(m);info.rifeError=std::move(message);
+            }
             if(o.targetFps!=lastTarget){
+                rifeLag.reset();
                 gpu.clearHistory();previous.reset();pending.reset();flowClock.reset();active=false;generatedRecently=false;lastTarget=o.targetFps;
+                rife.newPair();pairA={};inferred={};submittedPair=shownPair=false;missedPairs=0;
                 newFrame=true; // Show the latest real frame immediately on disable.
             }
             bool updated=newFrame;
@@ -336,15 +371,26 @@ void VideoPipeline::Impl::renderLoop(){
                 else {if(!previous)continue;f=previous;stamp=lastUnique;}
             }
             if(updated){
+                generatedPhases.newPair();
                 double media=f->timestamp/10000.;
                 double prevMedia=previous?previous->timestamp/10000.:media;
                 double dt=media-prevMedia;
                 bool valid=previous && !f->discontinuity &&
                            detail::usableFlowPair(dt,Ms(stamp-lastUnique).count(),o.targetFps,flowClock.period()) &&
                            previous->pixelAspect==f->pixelAspect && !sceneChange(*previous,*f);
-                if(!valid){active=false;flowClock.reset();gpu.clearHistory();}
+                if(o.rife && o.targetFps){
+                    // Only count actual opportunities, not scene cuts, repeated
+                    // pictures, minimized views, or initial driver/model warm-up.
+                    if(submittedPair && valid && now>warmUntil && r.right>0 && r.bottom>0)
+                        missedPairs=shownPair?0:missedPairs+1;
+                    else missedPairs=0;
+                    if(missedPairs>=5){overloaded=true;active=false;SetEvent(dirty);}
+                    rife.newPair();inferred={};pairA=valid?previous:FramePtr{};
+                    requestedPhase=inferredPhase=0;submittedPair=shownPair=false;
+                }
+                if(!valid || overloaded){active=false;flowClock.reset();rifeLag.reset();gpu.clearHistory();}
                 gpu.upload(*f);
-                if(valid&&gpu.pair()){
+                if(valid&&!overloaded&&gpu.pair()){
                     if(!active)deadline=now;
                     flowClock.pair(prevMedia,media,wallMs(stamp));
                     active=true;duration=dt;
@@ -355,29 +401,52 @@ void VideoPipeline::Impl::renderLoop(){
             if(updated && o.autoCrop && !o.original)
                 borders.observe(f->pixels.data(),std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
             bool tick=active&&now>=deadline;
+            auto queuePhase=[&](Clock::time_point due){
+                double phase=flowClock.preview(wallMs(due));
+                if(pairA && phase>std::max(.001,requestedPhase+.0001) && phase<.999){
+                    rife.request(pairA,previous,phase);requestedPhase=phase;submittedPair=true;
+                }
+            };
+            // A real pair can be admitted between output ticks. Start its
+            // earliest useful intermediate as soon as both endpoints exist.
+            if(active && o.rife && updated && !tick)queuePhase(deadline);
             if(!(take||changed||resized||tick||(!active&&updated)))continue;
             auto crop=borders.value();
             crop.l+=o.left;crop.t+=o.top;crop.r+=o.right;crop.b+=o.bottom;
             crop=detail::clampCrop(o.original?detail::Crop{}:crop,f->width,f->height);
             double t=active?flowClock.phase(wallMs(now)):1.;
+            double displayed=t;
+            const Frame* overrideFrame=nullptr;
+            if(active && o.rife && t<.999){
+                double fraction=0;
+                if(auto ready=rife.latest(t,fraction)){
+                    inferred=std::move(ready);inferredPhase=fraction;
+                }
+                // Hold A or the last earlier generated picture. Never rewind
+                // or hold a result past the end of its real pair.
+                displayed=inferred?inferredPhase:0.;overrideFrame=inferred.get();
+            }
             FramePtr image;
             detail::Gpu::PresentInfo presentInfo{};
             auto submitted=Clock::now();
-            try { presentInfo=gpu.present(o,crop,t,take?&image:nullptr); }
+            try { presentInfo=gpu.present(o,crop,displayed,take?&image:nullptr,overrideFrame); }
             catch(const std::exception& e) {
                 if(!o.sr&&!o.targetFps&&!o.edgeAA)throw;
                 // Preserve a working direct path if optional resources fail
                 // (e.g. a vendor shader/compiler error or allocation failure).
+                if(o.rife && o.targetFps)failedRifePresent=std::string("D3D11: ")+e.what();
                 failedAA=o.edgeAA;failedSr=o.sr;failedFlow=o.targetFps;o.sr=0;o.targetFps=0;o.edgeAA=false;
-                active=false;generatedRecently=false;t=1;
+                active=false;generatedRecently=false;t=displayed=1;overrideFrame=nullptr;
                 presentInfo=gpu.present(o,crop,t,take?&image:nullptr);
                 std::string why=e.what();std::lock_guard<std::mutex> lk(m);
-                info.status=L"增强失败，已切回直通："+std::wstring(why.begin(),why.end());
+                enhancementError=L"增强失败，已切回直通："+std::wstring(why.begin(),why.end());
             }
             auto after=Clock::now();
             const bool shown=presentInfo.viewWidth>0&&presentInfo.viewHeight>0;
             if(shown)++presented;
-            if(shown&&active&&t>.001&&t<.999){generatedRecently=true;lastGenerated=after;}
+            if(shown && active && generatedPhases.submit(displayed)){
+                ++generated;generatedRecently=true;lastGenerated=after;if(overrideFrame)shownPair=true;
+            }
             if(!active||Ms(after-lastGenerated).count()>200)generatedRecently=false;
             if(shown&&!take&&!changed&&!resized) {
                 double elapsed=std::min(100.,Ms(after-submitted).count());
@@ -395,6 +464,7 @@ void VideoPipeline::Impl::renderLoop(){
                 // Never submit a burst of stale synthetic frames after a stall.
                 deadline+=step;
                 if(deadline<=after)deadline+=step*((after-deadline)/step+1);
+                if(o.rife)queuePhase(deadline);
             }
             if(active && t>.001 && t<.999 && !take && !resized &&
                budget.slow(Ms(after-now).count(),flowClock.period())){
@@ -403,28 +473,36 @@ void VideoPipeline::Impl::renderLoop(){
             if(t>=1 && active && Ms(after-lastUnique).count()>duration*1.5)
                 active=false;
             if(!active)flowClock.reset();
+            if(!active || !o.rife || !shown)rifeLag.reset();
+            else if(tick)rifeLag.observe(wallMs(after),t,displayed,duration);
             {
                 std::lock_guard<std::mutex> lk(m);
-                info.srActive=presentInfo.srActive;info.runningSr=presentInfo.srActive?o.sr:0;info.flowActive=active&&generatedRecently;info.holdMs=active?flowClock.period():0;info.flowOverloaded=overloaded;
+                if(!failedAA&&!failedSr&&!failedFlow)enhancementError.clear();
+                info.srActive=presentInfo.srActive;info.runningSr=presentInfo.srActive?o.sr:0;info.flowActive=active&&generatedRecently;info.holdMs=active?flowClock.period()+rifeLag.value():0;info.flowOverloaded=overloaded;
+                info.rifeActive=o.rife&&info.flowActive;
                 info.cropWidth=f->width-crop.l-crop.r;info.cropHeight=f->height-crop.t-crop.b;
                 info.viewWidth=int(std::lround(presentInfo.viewWidth));info.viewHeight=int(std::lround(presentInfo.viewHeight));
                 info.native1to1=presentInfo.native1to1;info.edgeAAActive=presentInfo.edgeAAActive;
                 info.displayAspect=f->pixelAspect*info.cropWidth/info.cropHeight;
                 info.frameAgeMs=Ms(after-(o.targetFps?lastUnique:stamp)).count()+
-                                (active?(1.-t)*duration:0.);
+                                (active?(1.-displayed)*duration:0.);
                 info.enhancementMs=(presentInfo.srActive||presentInfo.edgeAAActive||active)?extraMs:0;
                 double elapsed=Ms(after-measure).count();
-                if(elapsed>=1000){info.presentFps=presented*1000./elapsed;measure=after;presented=0;}
+                if(!o.targetFps){generated=0;info.generatedFps=0;}
+                if(elapsed>=1000){
+                    info.presentFps=presented*1000./elapsed;info.generatedFps=generated*1000./elapsed;
+                    measure=after;presented=generated=0;
+                }
             }
             if(take){auto cb=std::move(take);cb(std::move(image));}
         }
     } catch(const std::exception& e) {
         std::string s=e.what();std::lock_guard<std::mutex> lk(m);
         renderError=L"图形链路失败："+std::wstring(s.begin(),s.end());
-        info.srActive=info.flowActive=false;info.holdMs=info.presentFps=0;
+        info.srActive=info.flowActive=info.rifeActive=false;info.holdMs=info.presentFps=info.generatedFps=0;
     } catch(...) {
         std::lock_guard<std::mutex> lk(m);renderError=L"图形设备不可用";
-        info.srActive=info.flowActive=false;info.holdMs=info.presentFps=0;
+        info.srActive=info.flowActive=info.rifeActive=false;info.holdMs=info.presentFps=info.generatedFps=0;
     }
     if(take)take({});
     {
@@ -438,7 +516,7 @@ VideoPipeline::VideoPipeline(HWND h):p(std::make_unique<Impl>(h)){}
 VideoPipeline::~VideoPipeline(){stop();}
 void VideoPipeline::start(const std::wstring& id,int modeIndex){
     stop();
-    {std::lock_guard<std::mutex> lk(p->m);p->quit=false;p->info={};p->renderError.clear();p->info.status=L"正在连接采集设备";p->seq=0;}
+    {std::lock_guard<std::mutex> lk(p->m);p->quit=false;p->info={};p->renderError.clear();p->enhancementError.clear();p->info.status=L"正在连接采集设备";p->seq=0;}
     ResetEvent(p->renderEnded);
     p->render=std::thread(&Impl::renderLoop,p.get());
     p->capture=std::thread(&Impl::captureLoop,p.get(),id,modeIndex);
@@ -459,17 +537,21 @@ void VideoPipeline::stop(){
     if(cb)cb({});
 }
 void VideoPipeline::options(const VideoOptions& o){
-    {std::lock_guard<std::mutex> lk(p->m);p->opts=o;p->opts.targetFps=o.targetFps?std::clamp(o.targetFps,30,240):0;
-     p->opts.sr=std::clamp(o.sr,0,3);p->opts.gamma=std::clamp(o.gamma,.5f,2.f);
+    {std::lock_guard<std::mutex> lk(p->m);
+     const int target=o.targetFps?std::clamp(o.targetFps,30,240):0;
+     if(target!=p->opts.targetFps || o.rife!=p->opts.rife)++p->fgRevision;
+     p->opts=o;p->opts.targetFps=target;
+     p->opts.sr=capui::sr::backend(true,o.sr);p->opts.gamma=std::clamp(o.gamma,.5f,2.f);
      ++p->revision;}
     SetEvent(p->dirty);
 }
 VideoStats VideoPipeline::stats() const{
     std::lock_guard<std::mutex> lk(p->m);
     auto s=p->info;
+    if(s.live&&!p->enhancementError.empty())s.status=p->enhancementError;
     if(!p->renderError.empty()){s.live=false;s.status=p->renderError;}
     else if(s.live&&Ms(Clock::now()-p->arrival).count()>1500){
-        s.live=false;s.srActive=s.flowActive=false;s.presentFps=s.sourceFps=s.holdMs=0;s.status=L"采集卡已连接，等待新的视频帧";
+        s.live=false;s.srActive=s.flowActive=s.rifeActive=false;s.presentFps=s.generatedFps=s.sourceFps=s.holdMs=0;s.status=L"采集卡已连接，等待新的视频帧";
     }
     return s;
 }

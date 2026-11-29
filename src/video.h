@@ -18,8 +18,9 @@ struct Frame {
 };
 using FramePtr = std::shared_ptr<const Frame>;
 struct VideoOptions {
-    int sr=0; // 0 = off, 1 = balanced EdgeNet 2x, 2 = full model residual, 3 = AMD FSR1 EASU + RCAS
+    int sr=0; // 0 = off, 1 = balanced EdgeNet 2x, 2 = full model residual, 3 = AMD FSR1 EASU + RCAS, 5 = NVIDIA NIS
     int targetFps=0; // 0 = off, otherwise 60..240
+    bool rife=false; // only used when targetFps > 0
     bool autoCrop=false, original=false, integerScale=false, cover=false, edgeAA=false;
     int left=0, top=0, right=0, bottom=0; // signed adjustments to detected crop
     float brightness=0, contrast=1, gamma=1; // [-.5,.5], [.5,2], [.5,2]
@@ -27,13 +28,17 @@ struct VideoOptions {
 struct VideoStats {
     bool live=false, srActive=false, flowActive=false, flowOverloaded=false;
     int width=0,height=0,cropWidth=0,cropHeight=0,viewWidth=0,viewHeight=0;
+    bool rifeActive=false;
+    std::wstring rifeError; // local runtime/model failure; never silently substitute a backend
     bool native1to1=false, edgeAAActive=false;
     int runningSr=0; // the last successfully presented SR algorithm, not the requested option
     Scan inputScan=Scan::Unknown;
     double displayAspect=0;
     // frameAgeMs: selected content age at Present return; excludes source,
     // capture-card/driver buffering, compositor scanout and panel response.
-    double sourceFps=0, presentFps=0, holdMs=0, frameAgeMs=0;
+    // holdMs: one real-frame look-ahead plus smoothed RIFE presentation
+    // phase lag. Neither mere selection nor a failed RIFE session adds delay.
+    double sourceFps=0, presentFps=0, generatedFps=0, holdMs=0, frameAgeMs=0;
     // Smoothed CPU submit/Present time for enhancement above latest
     // observed direct-mode baseline, excludes pair look-ahead and panel.
     double enhancementMs=0;

@@ -1,6 +1,19 @@
 # 采集画面可以用哪种 DLSS / FSR？
 
-**本版选择：FSR 1 用于空间放大；不分发 DLSS 5，不把光流补帧称为 FSR FG 或 DLSS-G。** 2026-11-30 核查了 NVIDIA/AMD 的公开文档、SDK 头文件，并用 GitHub [仓库搜索](https://github.com/search?q=DLSS5+in%3Aname%2Cdescription&type=repositories) 找到下面几个近期的图片/视频项目。核查的是接口、项目声明与许可证，没有下载或执行第三方运行库；不把上游展示当作 CapPlayer 实测。
+**本版选择：空间放大用 FSR 1、NIS，学习式增强可选 EdgeNet；插帧可选 FlowFuse 或本地 RIFE 4.26。它们都不是 DLSS 5。** 2026-11-30 核查了 NVIDIA/AMD 的公开文档、SDK 头文件，并用 GitHub [仓库搜索](https://github.com/search?q=DLSS5+in%3Aname%2Cdescription&type=repositories) 找到下面几个近期的图片/视频项目。核查的是接口、项目声明与许可证，不把上游展示当作 CapPlayer 实测。
+
+## 这两个项目中哪些技术可用于采集？
+
+| 核查的快照 | 上游做法 | CapPlayer 取舍 |
+|---|---|---|
+| [Veyra-NRVideo v2.2.2 整合说明](https://github.com/Likely7/Veyra-NRVideo/blob/v2.2.2/docs/INTEGRATION_2.2.2.md)（[Git 树 5248182](https://api.github.com/repos/Likely7/Veyra-NRVideo/git/trees/52481824847b6ad20c9872af1fa3575ff8b74141)），[RIFE 接口说明](https://github.com/Likely7/Veyra-NRVideo/blob/v2.2.2/docs/RIFE_DIRECTML.md) | 将 NR、空间超分、帧生成分开，先显示原画，NIS 可独立放大；RIFE 通过 ORT DirectML 在 D3D12 图中用按相位运行的模型生成中间帧。 | 采用独立 NIS 阶段和可选异步 RIFE；不引入整套播放器、驱动钩子、在线更新、NR 运行库或上游转换的 FP16 模型。 |
+| [PushFPS / PushFlow @ 4d88fbf](https://github.com/DosukaSOL/PushFPS/blob/4d88fbfb418ea2bf514198d769f625f95d5e424c/docs/PUSHFLOW.md)（[源码许可](https://github.com/DosukaSOL/PushFPS/blob/4d88fbfb418ea2bf514198d769f625f95d5e424c/LICENSE)） | 输入两张真实画面和相位；多个档位使用 RIFE + DirectML，可在较小尺寸估计运动，再通过 warp grid 与 mask 从原尺寸恢复细节。 | 自行实现与 D3D11 主链路相容的单任务槽调度及切镜保护；不复用它的可执行程序或复制其代码。当前为 RIFE 4.26 FP32 直接输出，并非 PushFlow 的质量档、GPU 零拷贝或低分辨率光流重建。 |
+
+特别核对了 Veyra 的 [第三方组件声明](https://github.com/Likely7/Veyra-NRVideo/blob/v2.2.2/THIRD_PARTY_NOTICES.md)：其中明确把社区修改的、未签名的 NR DLL 与源码分开。PushFPS 则在 [NOTICE](https://github.com/DosukaSOL/PushFPS/blob/4d88fbfb418ea2bf514198d769f625f95d5e424c/NOTICE.md) 中说明派生自 Veyra。我们参考两者的处理顺序和节拍，不加载这些 NR 组件，也不把其源码许可当作 NVIDIA 模型授权。
+
+**NVIDIA Image Scaling (NIS)**：从 [NVIDIA 官方 SDK v1.0.3 固定提交](https://github.com/NVIDIAGameWorks/NVIDIAImageScaling/tree/35e13ba316c98eeecf16f37eae70ce88019911f6)取着色器、配置和滤波系数；[MIT 声明](../notices/NVIDIA-NIS.txt)随包。本项目在 NVIDIA 菜单提供此项，使用 D3D11 Compute Shader 做空间放大与锐化，不需要 NGX、深度、运动矢量或网络下载。SDK 本身并非只支持 NVIDIA。
+
+**RIFE**：见[精确模型、文件来源和安装方法](RIFE.md)。本项目随源码提供微软 ONNX Runtime C 接口头及[许可](../notices/ONNX-Runtime.txt)，轻量安装器/源码包不含相关 DLL 或模型。RIFE 完整安装器另附固定权重与微软 DLL，原包许可及第三方声明随附；这不构成对其他厂商库或模型的授权。两版均不自动下载权重。两个参考项目有独立的超分/插帧路径；有 NIS/RIFE 的示例不能证明其中集成了可在任意显卡合规分发的 NVIDIA DLSS 5。
 
 ## 用户看到的演示是真的吗？
 

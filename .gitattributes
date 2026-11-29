@@ -1,2 +1,5 @@
 # Preserve upstream shader sources, including their original formatting.
 shaders/amd/*.h -text -whitespace
+shaders/nis/*.h -text -whitespace
+shaders/nis/*.hlsl -text -whitespace
+src/rife_ort/*.h -text -whitespace

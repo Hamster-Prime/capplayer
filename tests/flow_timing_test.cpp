@@ -1,4 +1,5 @@
 #include "../src/flow_timing.h"
+#include "../src/flow_scene.h"
 #include <cassert>
 #include <cstdio>
 #include <vector>
@@ -36,6 +37,28 @@ static void replay(double sourceHz,int target){
 }
 int main(){
     replay(30,120);replay(30000./1001,144);replay(60,240);
+    {
+        constexpr int w=319,h=181;
+        std::vector<uint8_t> leftRight(w*h*4),swap(w*h*4),flash(w*h*4),pan(w*h*4);
+        for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+            int i=4*(y*w+x);
+            // Both colours have the same original scene detector luma (B+2G+R)/4.
+            auto paint=[](uint8_t* p,bool left){
+                p[0]=left?212:20;p[1]=68;p[2]=left?20:212;
+            };
+            paint(leftRight.data()+i,x<w/2);paint(swap.data()+i,x>=w/2);
+            paint(flash.data()+i,x<w/2 && !(y<h/4 && x<w/4));
+            paint(pan.data()+i,(x+12)%w<w/2);
+            leftRight[i+3]=78; // ignore even a whole frame of changed padding
+        }
+        assert(sceneCutBgrx(leftRight.data(),swap.data(),w,h));
+        assert(!sceneCutBgrx(leftRight.data(),flash.data(),w,h));
+        assert(!sceneCutBgrx(leftRight.data(),pan.data(),w,h));
+        std::fill(pan.begin(),pan.end(),0);std::fill(flash.begin(),flash.end(),255);
+        assert(sceneCutBgrx(pan.data(),flash.data(),w,h));
+        assert(!sceneCutBgrx(flash.data(),flash.data(),w,h));
+        assert(sceneCutBgrx(pan.data(),flash.data(),1,1));
+    }
     // Duplicate HDMI fields whose RGB32 X bytes fluctuate still represent
     // a single real image. A genuine one-pixel motion is not deduplicated.
     std::vector<uint8_t> a(4000),b(4000);
@@ -58,8 +81,26 @@ int main(){
     clock.reset();assert(clock.mayAdvance(1242));
     clock.pair(4,20,1300);assert(clock.phase(1300)==0); // new epoch
     FlowBudget budget;
+    GeneratedPhases phases;
+    assert(!phases.submit(0) && phases.submit(.25));
+    assert(!phases.submit(.25) && !phases.submit(.125));
+    assert(phases.submit(.75) && !phases.submit(1.));
+    phases.newPair();assert(phases.submit(.25));
     assert(!budget.slow(300,16));assert(!budget.slow(1,16)); // shader warm-up
     for(int i=0;i<4;i++)assert(!budget.slow(21,16));
     assert(budget.slow(21,16));
+    // Real timeline A--B lasts one 30 fps period. Displaying the 1/4 result
+    // at a 3/4 deadline is an extra 1/2 period, even with a fast Present.
+    constexpr double period=1000./30;
+    RifePhaseLag lag;
+    lag.observe(100,.75,.25,period);
+    assert(std::abs(lag.value()-period*.5)<1e-6);
+    lag.observe(100,.75,.75,period); // no time elapsed: no extra smoothing step
+    assert(std::abs(lag.value()-period*.5)<1e-6);
+    lag.observe(250,1.,1.,period);
+    assert(std::abs(lag.value()-period*.5*std::exp(-1.))<1e-6);
+    lag.reset();assert(lag.value()==0); // bypass/cut/target switch
+    lag.observe(300,.25,.2502,period); // sub-tick acceptance tolerance: no negative delay
+    assert(lag.value()==0);
     std::puts("flow timing: pass");
 }

@@ -17,8 +17,15 @@ def inline(name):
 
 fsr_source='\n'.join([inline('display.inl'), '#define CAPPLAYER_FSR_NO_PQ 1\n#define A_GPU 1\n#define A_HLSL 1\n#define FSR_EASU_F 1\n#define FSR_RCAS_F 1',
                       (shader_dir/'amd/ffx_a.h').read_text(), (shader_dir/'amd/ffx_fsr1.h').read_text(), inline('fsr.inl')])
-def shader_for(entry): return fsr_source if entry in ('easuPS','rcasPS') else source
-entries=['easuPS','rcasPS','vs','plainPS','aaPS','showPS','coarsePS','finePS','synthPS','resPS']
+# Expand the same single include as NisGpu::compileNis; exercise the actual
+# SDR NVScaler compute entry, not a pixel shader or sharpen-only variant.
+nis_source=(shader_dir/'nis/NIS_Main.hlsl').read_text().replace(
+    '#include "NIS_Scaler.h"', (shader_dir/'nis/NIS_Scaler.h').read_text())
+def shader_for(entry):
+    return nis_source if entry=='main' else fsr_source if entry in ('easuPS','rcasPS') else source
+def stage_for(entry):
+    return 'comp' if entry=='main' else 'vert' if entry=='vs' else 'frag'
+entries=['main','easuPS','rcasPS','vs','plainPS','aaPS','showPS','coarsePS','finePS','synthPS','resPS']
 
 
 def windows():
@@ -35,7 +42,7 @@ def windows():
     for entry in entries:
         src=shader_for(entry).encode()
         code,err=void(),void()
-        profile=b'vs_5_0' if entry=='vs' else b'ps_5_0'
+        profile={'comp':b'cs_5_0', 'vert':b'vs_5_0', 'frag':b'ps_5_0'}[stage_for(entry)]
         hr=compile(src,len(src),None,None,None,entry.encode(),profile,
                    (1<<11)|(1<<15),0,ctypes.byref(code),ctypes.byref(err))
         detail=''
@@ -55,7 +62,7 @@ else:
         spv=Path(tmp)/'out.spv'
         for entry in entries:
             src.write_text(shader_for(entry))
-            subprocess.run(['glslangValidator','-D','-V','-S','vert' if entry=='vs' else 'frag',
+            subprocess.run(['glslangValidator','-D','-V','-S',stage_for(entry),
                             '-e',entry,'-o',spv,src],check=True)
             subprocess.run(['spirv-val',spv],check=True)
             print(f'{entry}: OK')

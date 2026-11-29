@@ -20,7 +20,7 @@ constexpr int titleHeight=38, cornerDiameter=26;
 enum Id { Shot=101, Record, Sr, Flow, Mute, VolDown, VolUp, Full, Settings, Original,
     Dev=201, Mode, Profile, SwitchProfile, Rescan, Osd, Info, Input, Output, Exclusive, Level, Night,
     Volume, Delay, AudioState, Quality, Target, AutoCrop, Raw, Pixel, Cover, Left, Top, Right, Bottom,
-    Brightness, Contrast, Gamma, Apply, Cancel, TabDev, TabVideo, TabAudio, Folder, EdgeAA, QualityNote };
+    Brightness, Contrast, Gamma, Apply, Cancel, TabDev, TabVideo, TabAudio, Folder, EdgeAA, QualityNote, FgBackend };
 const Id dockIds[]={Shot,Record,Sr,Flow,Mute,VolDown,VolUp,Full,Settings};
 const wchar_t* dockTitles[]={L"截图",L"录制",L"超分",L"补帧",L"声音",L"−",L"＋",L"全屏",L"设置"};
 const int dockWidths[]={61,64,68,68,70,42,42,63,64};
@@ -269,7 +269,7 @@ struct Window::Impl {
             line.top=px(31);line.bottom=px(52);
             draw(dc,strongFont,RGB(244,247,249),line,s.mode);
             line.top=px(53);line.bottom=px(74);
-            draw(dc,textFont,muted,line,L"采集 "+number(s.sourceFps)+L" fps    /    呈现 "+number(s.presentFps)+L" fps");
+            draw(dc,textFont,muted,line,L"采集 "+number(s.sourceFps)+L"   /   呈现 "+number(s.presentFps)+L"   /   其中新补帧 "+number(s.generatedFps)+L" fps");
             line.top=px(75);line.bottom=px(96);
             auto detail=s.algorithm.empty()?std::wstring(L"无超分 / 无补帧"):s.algorithm;
             if(s.flowActive)detail+=L" · "+std::to_wstring(o.targetFps)+L" Hz";
@@ -400,7 +400,9 @@ struct Window::Impl {
         label(tab,L"补帧目标",369,106,83,24);HWND t=combo(tab,Target,454,101,224,300);
         for(auto v:{L"关闭",L"60 Hz",L"120 Hz",L"144 Hz",L"240 Hz"})item(t,v);
         SetWindowLongPtrW(label(tab,L"",24,136,654,23),GWLP_ID,QualityNote);
-        label(tab,L"FlowFuse 块匹配光流补帧：约增加 1 个源帧（30 fps：33 ms；60 fps：17 ms）及计算耗时。",24,161,654,34);
+        label(tab,L"补帧算法",24,166,84,24);HWND fg=combo(tab,FgBackend,117,161,221,180);
+        item(fg,L"FlowFuse · 块匹配光流");item(fg,L"RIFE 4.26 · 本地 DirectML");
+        label(tab,L"前视约 1 帧（30 fps：33 ms）＋计算时间。RIFE 离线完整版已含模型；轻量版需另装。",355,156,325,42);
         checkBox(tab,AutoCrop,L"自动去黑边",24,200,142,26);
         checkBox(tab,Raw,L"原始画面（不裁切）",172,200,178,26);
         checkBox(tab,Pixel,L"整数倍缩放",359,200,133,26);
@@ -436,15 +438,16 @@ struct Window::Impl {
         const int id=(int)SendMessageW(q,CB_GETITEMDATA,selected(q),0);
         setText(ctrl(QualityNote),id==sr::Dlss5Experiment
             ? L"DLSS 5 实验模式：本版未集成神经渲染运行库；不执行超分，不加载第三方 DLL。"
+            : id==sr::Nis ? L"NVIDIA Image Scaling 1.0.3：方向滤波放大及锐化，非 AI；原生尺寸旁路。"
             : id==sr::Fsr1 ? L"AMD FSR 1.0：空间超分（EASU + RCAS），仅放大时运行；不生成中间帧。"
             : id==sr::Off ? L"超分已关闭；原生分辨率可在视频信息中核对。"
             : L"EdgeNet 2×：本地轻量神经网络，仅在放大时运行。");
     }
     void syncQuality(){
         HWND q=ctrl(Quality);SendMessageW(q,CB_RESETCONTENT,0,0);
-        const wchar_t* names[]={L"关闭",L"EdgeNet 2× · 均衡",L"EdgeNet 2× · 质量",L"AMD FSR 1.0 · EASU + RCAS",L"NVIDIA DLSS 5 · 实验（未运行）"};
+        const wchar_t* names[]={L"关闭",L"EdgeNet 2× · 均衡",L"EdgeNet 2× · 质量",L"AMD FSR 1.0 · EASU + RCAS",L"NVIDIA DLSS 5 · 实验（未运行）",L"NVIDIA Image Scaling · NIS"};
         int want=win.options_.superResolution?win.options_.srQuality:sr::Off;
-        for(int id=sr::Off;id<=sr::Dlss5Experiment;++id){
+        for(int id=sr::Off;id<=sr::Nis;++id){
             if(!sr::offered(win.vendor_,id))continue;
             auto index=SendMessageW(q,CB_ADDSTRING,0,(LPARAM)names[id]);if(index<0)continue;
             SendMessageW(q,CB_SETITEMDATA,index,id);
@@ -458,7 +461,7 @@ struct Window::Impl {
         const auto& o=win.options_;
         fillList(ctrl(Dev),win.devices_,o.deviceId,L"自动选择视频设备");syncModes();
         setText(ctrl(Profile),o.profile);check(ctrl(Osd),o.showOsd);check(ctrl(Info),o.persistentInfo);check(ctrl(EdgeAA),o.edgeAA);
-        syncQuality();
+        syncQuality();choose(ctrl(FgBackend),o.rife?1:0);
         choose(ctrl(Target),!o.frameGeneration?0:o.targetFps==60?1:o.targetFps==144?3:o.targetFps==240?4:2);
         check(ctrl(AutoCrop),o.autoCrop);check(ctrl(Raw),o.original);check(ctrl(Pixel),o.integerScale);check(ctrl(Cover),o.cover);
         setText(ctrl(Left),std::to_wstring(o.cropLeft));setText(ctrl(Top),std::to_wstring(o.cropTop));
@@ -496,6 +499,7 @@ struct Window::Impl {
         next.showOsd=checked(ctrl(Osd));next.persistentInfo=checked(ctrl(Info));next.edgeAA=checked(ctrl(EdgeAA));
         int q=(int)SendMessageW(ctrl(Quality),CB_GETITEMDATA,selected(ctrl(Quality)),0),t=selected(ctrl(Target));int targets[]={0,60,120,144,240};
         next.superResolution=q>0 && sr::offered(win.vendor_,q);if(next.superResolution)next.srQuality=q;
+        next.rife=selected(ctrl(FgBackend))==1;
         next.frameGeneration=t>0;if(t>0&&t<5)next.targetFps=targets[t];
         next.autoCrop=checked(ctrl(AutoCrop));next.original=checked(ctrl(Raw));next.integerScale=checked(ctrl(Pixel));next.cover=checked(ctrl(Cover));
         double val;

@@ -20,6 +20,7 @@ struct Options {
     bool superResolution = false;
     int srQuality = sr::EdgeBalanced; // stored preference (includes non-rendering experiment)
     bool frameGeneration = false;
+    bool rife = false; // optional local RIFE v4.26 / DirectML rather than FlowFuse
     int targetFps = 120;
     bool autoCrop = true;
     bool original = false;
@@ -37,7 +38,7 @@ struct Options {
 
 struct Status {
     bool live=false, srActive=false, flowActive=false, flowOverloaded=false, recording=false;
-    double sourceFps=0, presentFps=0, videoDelayMs=0;
+    double sourceFps=0, presentFps=0, generatedFps=0, videoDelayMs=0;
     std::wstring deviceName, mode, algorithm, message, audioMessage;
 };
 

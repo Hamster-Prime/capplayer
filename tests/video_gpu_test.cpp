@@ -1,5 +1,6 @@
 // Optional integration test: requires a D3D11 device and an interactive desktop.
 #include "../src/video_gpu.h"
+#include "../src/sr_modes.h"
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -144,6 +145,18 @@ int main(int argc,char** argv){
         SetWindowPos(window,nullptr,0,0,w,h,SWP_NOMOVE|SWP_NOZORDER);
         o={};gpu.upload(a);
         gpu.upload(b);o.targetFps=120;
+        {
+            // Treat external inference as a third display input, never a real
+            // endpoint. A missed RIFE tick cannot silently trigger FlowFuse.
+            auto fixture=pattern(19);o.rife=true;
+            gpu.present(o,{},.25,&out,&fixture);
+            if(out->pixels!=fixture.pixels)throw std::runtime_error("RIFE output not selected");
+            gpu.present(o,{},.5,&out);
+            if(out->pixels!=a.pixels)throw std::runtime_error("RIFE miss changed older endpoint");
+            gpu.present(o,{},1,&out);
+            if(out->pixels!=b.pixels)throw std::runtime_error("RIFE corrupted latest real frame");
+            o.rife=false;
+        }
         for(int i:{1,2,3}){
             double t=.25*i;auto gt=pattern(shift*i/4);auto fade=a;
             for(size_t j=0;j<fade.pixels.size();++j)fade.pixels[j]=(uint8_t)std::lround((1-t)*a.pixels[j]+t*b.pixels[j]);
@@ -152,6 +165,30 @@ int main(int argc,char** argv){
             std::printf("phase %.2f: interpolation MSE %.4f, crossfade %.4f\n",t,actual,baseline);
             ppm(dir,"phase-"+std::to_string(i),*out);
             if(actual>=baseline)throw std::runtime_error("motion-warp did not improve known translation");
+        }
+        {
+            // Constant Rec.709 luma (to within one 8-bit code after rounding);
+            // only the colour edges carry the translation. The B channel is
+            // the signal in this chart, which is what mse() compares.
+            auto chroma=[](int offset){
+                auto f=pattern(offset);
+                for(size_t j=0;j<f.pixels.size();j+=4){
+                    f.pixels[j+1]=uint8_t(std::lround(144-.0722/.7152*f.pixels[j]));
+                    f.pixels[j+2]=95;
+                }
+                return f;
+            };
+            auto p=chroma(0),q=chroma(shift);
+            gpu.clearHistory();gpu.upload(p);gpu.upload(q);
+            for(int i:{1,2,3}){
+                double t=.25*i;auto truth=chroma(shift*i/4),fade=p;
+                for(size_t j=0;j<fade.pixels.size();j+=4)
+                    fade.pixels[j]=uint8_t(std::lround((1-t)*p.pixels[j]+t*q.pixels[j]));
+                gpu.present(o,{},t,&out);
+                double actual=mse(*out,truth),baseline=mse(fade,truth);
+                std::printf("isoluminant translation %.2f: B-channel MSE %.4f vs crossfade %.4f\n",t,actual,baseline);
+                if(actual>=.75*baseline)throw std::runtime_error("chroma motion unresolved");
+            }
         }
         // A fixed overlay over the translating texture must remain fixed:
         // a block motion vector inferred from the background cannot drag
@@ -190,23 +227,36 @@ int main(int argc,char** argv){
         o.sr=3;shown=gpu.present(o,{},1,&out);
         if(!shown.srActive || mse(*off,*out)<.1 || mse(*edgeNet,*out)<.1)
             throw std::runtime_error("FSR no effect / wrong algorithm");
+        // Third spatial scaler uses the embedded NVIDIA NVScaler compute
+        // kernel. Distinguish it from passthrough, FSR and EdgeNet.
+        const auto fsr=out;
+        o.sr=capui::sr::Nis;shown=gpu.present(o,{},1,&out);
+        if(!shown.srActive || mse(*off,*out)<.1 || mse(*edgeNet,*out)<.1 || mse(*fsr,*out)<.1)
+            throw std::runtime_error("NIS no effect / wrong algorithm");
         auto card=b;
         for(int y=0;y<h;++y)for(int x=0;x<w;++x){
             bool keep=x>=8&&x<w-8&&y>=6&&y<h-6;
             for(int c=0;c<3;++c)card.pixels[4*(x+y*w)+c]=keep?81+c*23:250;
         }
         gpu.upload(card);
-        shown=gpu.present(o,{8,6,8,6},1,&out);
-        auto v=cap::detail::layout(out->width,out->height,w-16,h-12,false,false,1);
-        for(int y=0;y<out->height;++y)for(int x=0;x<out->width;++x){
-            bool inside=x+.5>=v.x&&x+.5<v.x+v.w&&y+.5>=v.y&&y+.5<v.y+v.h;
-            for(int c=0;c<3;++c)if(std::abs(int(out->pixels[4*(x+y*out->width)+c])-(inside?81+c*23:0))>1)
-                throw std::runtime_error("FSR crop/letterbox borders leaked");
+        for (auto scaler : {capui::sr::Fsr1, capui::sr::Nis}) {
+            // This viewport is >2x after cropping. In the NIS path it
+            // exercises the capped intermediate, crop copy and final fit.
+            SetWindowPos(window,nullptr,0,0,w*2+3,h*2+1,SWP_NOMOVE|SWP_NOZORDER);
+            o.sr=scaler;
+            shown=gpu.present(o,{8,6,8,6},1,&out);
+            if(!shown.srActive)throw std::runtime_error("crop SR bypassed");
+            auto v=cap::detail::layout(out->width,out->height,w-16,h-12,false,false,1);
+            for(int y=0;y<out->height;++y)for(int x=0;x<out->width;++x){
+                bool inside=x+.5>=v.x&&x+.5<v.x+v.w&&y+.5>=v.y&&y+.5<v.y+v.h;
+                for(int c=0;c<3;++c)if(std::abs(int(out->pixels[4*(x+y*out->width)+c])-(inside?81+c*23:0))>1)
+                    throw std::runtime_error("SR crop/letterbox borders leaked");
+            }
+            SetWindowPos(window,nullptr,0,0,w,h,SWP_NOMOVE|SWP_NOZORDER);
+            shown=gpu.present(o,{},1,&out);
+            if(shown.srActive||out->pixels!=card.pixels)throw std::runtime_error("SR 1:1 bypass failed");
         }
-        SetWindowPos(window,nullptr,0,0,w,h,SWP_NOMOVE|SWP_NOZORDER);
-        shown=gpu.present(o,{},1,&out);
-        if(shown.srActive||out->pixels!=card.pixels)throw std::runtime_error("FSR 1:1 bypass failed");
-        std::puts("FSR1 EASU + RCAS: distinct readback, crop/letterbox guards and native bypass pass");
+        std::puts("FSR1 and NIS: distinct readbacks, crop/letterbox guards and native bypass pass");
         // Non-integral shrink: compare every output pixel with the analytic
         // area of the input checkerboard it covers, not just the mean (which
         // is also ~128 for a badly aliased alternating black/white output).
@@ -247,6 +297,7 @@ int main(int argc,char** argv){
             gpu.upload(chart);o.sr=0;gpu.present(o,{},1,&out);ppm(dir,"chart-d3d11-off",*out);
             o.sr=2;gpu.present(o,{},1,&out);ppm(dir,"chart-d3d11-edgenet",*out);
             o.sr=3;gpu.present(o,{},1,&out);ppm(dir,"chart-d3d11-fsr1",*out);
+            o.sr=capui::sr::Nis;gpu.present(o,{},1,&out);ppm(dir,"chart-d3d11-nis",*out);
         }
         std::puts("D3D11 synthetic input/readback: pass");
     }catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());result=1;}

@@ -4,28 +4,37 @@ float lum(Texture2D<float4> tex,float2 p) {
     return luminance(tex.SampleLevel(lin,p*size.xy,0).rgb);
 }
 // Bidirectional block motion from a coarse grid followed by local refinement.
-// Candidate costs are five bilinear luma taps (cross), plus a small displacement
-// penalty so textureless blocks prefer the inherited motion.
-float sad(Texture2D<float4> to,float2 p,float2 v,float spacing,float4 taps,float center){
+// Same five texture reads per candidate as luma SAD, but take the absolute
+// difference BEFORE reducing RGB. Isoluminant sprites otherwise have no
+// searchable edges. Neutral ramps keep their original cost/penalty ratio.
+struct FlowPatch {float3 l;float3 r;float3 u;float3 d;float3 c;};
+FlowPatch readPatch(Texture2D<float4> tex,float2 p,float spacing){
     float2 x=float2(spacing,0),y=x.yx;
-    float2 q=p+v;
-    float4 s=float4(lum(to,q-x),lum(to,q+x),lum(to,q-y),lum(to,q+y));
-    return dot(abs(taps-s),float4(1,1,1,1))+abs(center-lum(to,q));
+    FlowPatch s;
+    s.l=tex.SampleLevel(lin,(p-x)*size.xy,0).rgb;
+    s.r=tex.SampleLevel(lin,(p+x)*size.xy,0).rgb;
+    s.u=tex.SampleLevel(lin,(p-y)*size.xy,0).rgb;
+    s.d=tex.SampleLevel(lin,(p+y)*size.xy,0).rgb;
+    s.c=tex.SampleLevel(lin,p*size.xy,0).rgb;
+    return s;
+}
+float colourError(float3 delta){return dot(delta,float3(.30,.45,.25));}
+float sad(Texture2D<float4> to,float2 p,float2 v,float spacing,FlowPatch ref){
+    FlowPatch s=readPatch(to,p+v,spacing);
+    return colourError(abs(s.l-ref.l)+abs(s.r-ref.r)+abs(s.u-ref.u)+abs(s.d-ref.d)+abs(s.c-ref.c));
 }
 float2 estimate(Texture2D<float4> from,Texture2D<float4> to,float2 p,
                 float2 seed,float stepSize,float spacing) {
-    float2 x=float2(spacing,0),y=x.yx;
-    float4 taps=float4(lum(from,p-x),lum(from,p+x),lum(from,p-y),lum(from,p+y));
-    float center=lum(from,p);
+    FlowPatch taps=readPatch(from,p,spacing);
     float2 best=seed;
-    float cost=sad(to,p,seed,spacing,taps,center);
+    float cost=sad(to,p,seed,spacing,taps);
     [loop] for(int iteration=0;iteration<3;iteration++){
         float2 base=best;
         [loop] for(int dy=-1;dy<=1;dy++){
             [loop] for(int dx=-1;dx<=1;dx++){
                 if(dx==0 && dy==0)continue;
                 float2 v=base+float2(dx,dy)*stepSize;
-                float c=sad(to,p,v,spacing,taps,center)+length(v-seed)*.001;
+                float c=sad(to,p,v,spacing,taps)+length(v-seed)*.001;
                 if(c<cost){best=v;cost=c;}
             }
         }
@@ -35,17 +44,15 @@ float2 estimate(Texture2D<float4> from,Texture2D<float4> to,float2 p,
 }
 float2 searchGrid(Texture2D<float4> from,Texture2D<float4> to,float2 p){
     float spacing=7.;
-    float2 x=float2(spacing,0),y=x.yx;
-    float4 taps=float4(lum(from,p-x),lum(from,p+x),lum(from,p-y),lum(from,p+y));
-    float center=lum(from,p);
+    FlowPatch taps=readPatch(from,p,spacing);
     float2 best=0;
-    float cost=sad(to,p,0,spacing,taps,center);
+    float cost=sad(to,p,0,spacing,taps);
     // Evaluate the whole coarse grid to avoid early greedy decisions on
     // repeated texture. At 1 vector/32x32 pixels this stage stays bounded.
     [loop] for(int dy=-4;dy<=4;dy++){
         [loop] for(int dx=-4;dx<=4;dx++){
             float2 v=float2(dx,dy)*4.;
-            float c=sad(to,p,v,spacing,taps,center)+length(v)*.00035;
+            float c=sad(to,p,v,spacing,taps)+length(v)*.00035;
             if(c<cost){best=v;cost=c;}
         }
     }
@@ -80,8 +87,10 @@ float4 synthPS(float4 pos:SV_Position):SV_Target {
     float2 pa=uv-t*va*size.xy,pb=uv-(1-t)*vb*size.xy;
     float3 ca=A.SampleLevel(lin,pa,0).rgb,cb=B.SampleLevel(lin,pb,0).rgb;
     float2 ma=pa+va*size.xy,mb=pb+vb*size.xy;
-    float ea=abs(luminance(ca)-luminance(B.SampleLevel(lin,ma,0).rgb));
-    float eb=abs(luminance(cb)-luminance(A.SampleLevel(lin,mb,0).rgb));
+    float3 deltaA=ca-B.SampleLevel(lin,ma,0).rgb,deltaB=cb-A.SampleLevel(lin,mb,0).rgb;
+    // Preserve the luma features FlowFuse was trained on; independently
+    // reject a warp when its correspondence matches only in luma.
+    float ea=abs(luminance(deltaA)),eb=abs(luminance(deltaB));
     float qa=saturate(length(va+M.SampleLevel(lin,ma,0).zw)/16.);
     float qb=saturate(length(vb+M.SampleLevel(lin,mb,0).xy)/16.);
     // Keep the learned blend continuous to the exact real endpoints.
@@ -89,8 +98,8 @@ float4 synthPS(float4 pos:SV_Position):SV_Target {
     // When neither direction reprojects well (occlusion, repeated texture),
     // reduce the displacement itself; changing only the blend weight leaves
     // an unreliable block wobbling between two already-warped locations.
-    float qualityA=(1.-smoothstep(.045,.18,ea))*(1.-smoothstep(.12,.55,qa));
-    float qualityB=(1.-smoothstep(.045,.18,eb))*(1.-smoothstep(.12,.55,qb));
+    float qualityA=(1.-smoothstep(.045,.18,max(ea,colourError(abs(deltaA)))))*(1.-smoothstep(.12,.55,qa));
+    float qualityB=(1.-smoothstep(.045,.18,max(eb,colourError(abs(deltaB)))))*(1.-smoothstep(.12,.55,qb));
     ca=lerp(realA,ca,qualityA);
     cb=lerp(realB,cb,qualityB);
     return float4(lerp(ca,cb,blend),1);

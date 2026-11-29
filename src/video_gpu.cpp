@@ -3,6 +3,8 @@
 #endif
 #include "video_gpu.h"
 #include "video_win.h"
+#include "sr_modes.h"
+#include "nis_gpu.h"
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <d3dcompiler.h>
@@ -62,7 +64,8 @@ struct Gpu::Data {
     Ptr<ID3D11VertexShader> vertex;
     Ptr<ID3D11PixelShader> plain,show,res,coarse,fine,synth,easu,rcas,aa;
     Ptr<ID3D11Buffer> uniform;Ptr<ID3D11SamplerState> linear,point;
-    Texture frames[2], grid1,grid2,generated,residuals;int index=0,count=0,w=0,h=0,vw=0,vh=0;
+    Texture inferredFrame,frames[2], grid1,grid2,generated,residuals;int index=0,count=0,w=0,h=0,vw=0,vh=0;
+    NisGpu nis;
     Texture upscaled; // allocated only for the two-pass FSR path
     bool motionReady=false;double pixelAspect=1;
     explicit Data(HWND wnd):window(wnd) {
@@ -143,14 +146,14 @@ void Gpu::upload(const Frame& f){
     g.pixelAspect=f.pixelAspect;
     if(f.width!=g.w||f.height!=g.h){
         g.w=f.width;g.h=f.height;
-        g.frames[0]={};g.frames[1]={};g.grid1={};g.grid2={};g.generated={};g.residuals={};g.count=0;
+        g.frames[0]={};g.frames[1]={};g.inferredFrame={};g.grid1={};g.grid2={};g.generated={};g.residuals={};g.count=0;
     }
     g.index=1-g.index;auto& t=g.frames[g.index];
     if(!t.tex)t=g.texture(g.w,g.h,DXGI_FORMAT_B8G8R8A8_UNORM,false);
     g.ctx->UpdateSubresource(t.tex.get(),0,nullptr,f.pixels.data(),g.w*4,0);
     g.count=std::min(2,g.count+1);g.motionReady=false;
 }
-Gpu::PresentInfo Gpu::present(const VideoOptions& opt,Crop crop,double fraction,FramePtr* copy) {
+Gpu::PresentInfo Gpu::present(const VideoOptions& opt,Crop crop,double fraction,FramePtr* copy,const Frame* inferred) {
     PresentInfo result{};
     auto& g=*d;if(!g.count)return result;
     RECT rc{};if(!GetClientRect(g.window,&rc)||rc.right<=0||rc.bottom<=0)return result;
@@ -166,7 +169,13 @@ Gpu::PresentInfo Gpu::present(const VideoOptions& opt,Crop crop,double fraction,
     auto a=g.frames[1-g.index].srv.get(),b=g.frames[g.index].srv.get();
     auto input=b;
     if(opt.targetFps&&g.count>1&&fraction<.999){
-        if(fraction<=.001)input=a;
+        if(opt.rife && inferred) {
+            if(inferred->width!=g.w || inferred->height!=g.h || inferred->pixels.size()!=size_t(g.w)*g.h*4)
+                throw std::runtime_error("Invalid RIFE frame size");
+            if(!g.inferredFrame.tex)g.inferredFrame=g.texture(g.w,g.h,DXGI_FORMAT_B8G8R8A8_UNORM,false);
+            g.ctx->UpdateSubresource(g.inferredFrame.tex.get(),0,nullptr,inferred->pixels.data(),g.w*4,0);
+            input=g.inferredFrame.srv.get();
+        }else if(opt.rife || fraction<=.001)input=a; // RIFE miss: never substitute FlowFuse
         else{
             int cw=(g.w+31)/32,ch=(g.h+31)/32,fw=(g.w+11)/12,fh=(g.h+11)/12;
             if(!g.grid1.tex){g.grid1=g.texture(cw,ch,DXGI_FORMAT_R16G16B16A16_FLOAT,true);
@@ -199,13 +208,26 @@ Gpu::PresentInfo Gpu::present(const VideoOptions& opt,Crop crop,double fraction,
     u.phase[1]=result.native1to1?2.f:minify?3.f:opt.integerScale?1.f:0.f;
     u.controls[0]=opt.brightness;u.controls[1]=opt.contrast;u.controls[2]=opt.gamma;
     // Never apply sharpening on a native or shrinking output lattice.
-    const bool useSr=opt.sr && !result.native1to1 && !minify;
-    const bool useFsr=useSr && opt.sr==3;
+    const bool useSr=capui::sr::backend(true,opt.sr) && !result.native1to1 && !minify;
+    const bool useFsr=useSr && opt.sr==capui::sr::Fsr1;
+    const bool useNis=useSr && opt.sr==capui::sr::Nis;
     if(useFsr){
         g.shader(g.easu,"easuPS");g.shader(g.rcas,"rcasPS");
         if(!g.upscaled.tex)g.upscaled=g.texture(g.vw,g.vh,DXGI_FORMAT_R8G8B8A8_UNORM,true);
         g.pass(g.easu.get(),g.upscaled.rtv.get(),g.vw,g.vh,u,nullptr,input);
         g.pass(g.rcas.get(),g.back.get(),g.vw,g.vh,u,nullptr,g.upscaled.srv.get());
+        result.srActive=true;
+    }else if(useNis){
+        // NIS emits only the active picture. Apply fit/cover, letterboxing
+        // and colour controls exactly once, in the ordinary display pass.
+        const auto n=g.nis.run(g.d.get(),g.ctx.get(),input,g.w,g.h,crop,v.w,v.h);
+        u.size[0]=1.f/n.width;u.size[1]=1.f/n.height;
+        u.size[2]=u.clip[2]=float(n.width);u.size[3]=u.clip[3]=float(n.height);
+        u.clip[0]=u.clip[1]=0;
+        // Fractional origins (or >2x enlargement) require normalized
+        // sampling even if the rounded texture dimensions equal the view.
+        u.phase[1]=opt.integerScale?1.f:0.f;
+        g.pass(g.plain.get(),g.back.get(),g.vw,g.vh,u,nullptr,n.srv);
         result.srActive=true;
     }else if(useSr){
         if(!g.residuals.tex)g.residuals=g.texture(g.w,g.h,DXGI_FORMAT_R16G16B16A16_FLOAT,true);
@@ -217,7 +239,7 @@ Gpu::PresentInfo Gpu::present(const VideoOptions& opt,Crop crop,double fraction,
     // shader has no AA branches or neighbour fetches after optimization.
     result.edgeAAActive=opt.edgeAA && result.native1to1 && !opt.original && !opt.integerScale;
     if(result.edgeAAActive)g.shader(g.aa,"aaPS");
-    if(!useFsr)g.pass(useSr?g.show.get():result.edgeAAActive?g.aa.get():g.plain.get(),g.back.get(),g.vw,g.vh,u,nullptr,input,nullptr,useSr?g.residuals.srv.get():nullptr);
+    if(!useFsr&&!useNis)g.pass(useSr?g.show.get():result.edgeAAActive?g.aa.get():g.plain.get(),g.back.get(),g.vw,g.vh,u,nullptr,input,nullptr,useSr?g.residuals.srv.get():nullptr);
     if(copy)*copy=g.copy();
     ck(g.chain->Present(0,0),"Present");
     return result;
