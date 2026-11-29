@@ -15,7 +15,7 @@ public:
     struct PresentInfo {
         double viewWidth=0, viewHeight=0;
         bool native1to1=false;
-        bool srActive=false;
+        bool srActive=false, edgeAAActive=false;
     };
     PresentInfo present(const VideoOptions& opt,Crop crop,double fraction, FramePtr* copy);
 };

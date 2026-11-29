@@ -20,13 +20,31 @@ const char enhancementSource[]=
 #include "../shaders/display.inl"
 #include "../shaders/video.inl"
 ;
+const char fsrEntrySource[]=
+#include "../shaders/fsr.inl"
+;
+std::string resourceHeader(WORD id){
+    const auto module=GetModuleHandleW(nullptr);
+    const auto rs=FindResourceW(module,MAKEINTRESOURCEW(id),RT_RCDATA);
+    if(!rs)throw std::runtime_error("Missing FSR shader header");
+    const auto data=LockResource(LoadResource(module,rs));
+    if(!data)throw std::runtime_error("Unreadable FSR shader header");
+    return std::string(static_cast<const char*>(data),SizeofResource(module,rs));
+}
 void ck(HRESULT hr,const char* what){
     if(FAILED(hr)){char code[16]{};std::snprintf(code,sizeof(code),"%08x",(unsigned)hr);throw std::runtime_error(std::string(what)+" "+code);}
 }
 Ptr<ID3DBlob> compile(const char* entry,const char* profile){
     Ptr<ID3DBlob> b,err;
-    bool plain=!std::strcmp(entry,"vs")||!std::strcmp(entry,"plainPS");
-    auto hr=D3DCompile(plain?plainSource:enhancementSource,plain?sizeof(plainSource)-1:sizeof(enhancementSource)-1,nullptr,nullptr,nullptr,entry,profile,
+    bool plain=!std::strcmp(entry,"vs")||!std::strcmp(entry,"plainPS")||!std::strcmp(entry,"aaPS");
+    const char* source=plain?plainSource:enhancementSource;
+    std::string fsr;
+    if(!std::strcmp(entry,"easuPS")||!std::strcmp(entry,"rcasPS")){
+        fsr=std::string(plainSource)+"\n#define CAPPLAYER_FSR_NO_PQ 1\n#define A_GPU 1\n#define A_HLSL 1\n#define FSR_EASU_F 1\n#define FSR_RCAS_F 1\n"+
+            resourceHeader(301)+"\n"+resourceHeader(302)+"\n"+fsrEntrySource;
+        source=fsr.data();
+    }
+    auto hr=D3DCompile(source,std::strlen(source),nullptr,nullptr,nullptr,entry,profile,
                        D3DCOMPILE_ENABLE_STRICTNESS|D3DCOMPILE_OPTIMIZATION_LEVEL3,0,b.put(),err.put());
     if(FAILED(hr)&&err){OutputDebugStringA(static_cast<const char*>(err->GetBufferPointer()));}
     ck(hr,entry);return b;
@@ -42,9 +60,10 @@ struct Gpu::Data {
     HWND window;Ptr<ID3D11Device> d;Ptr<ID3D11DeviceContext> ctx;
     Ptr<IDXGISwapChain> chain;Ptr<ID3D11RenderTargetView> back;
     Ptr<ID3D11VertexShader> vertex;
-    Ptr<ID3D11PixelShader> plain,show,res,coarse,fine,synth;
+    Ptr<ID3D11PixelShader> plain,show,res,coarse,fine,synth,easu,rcas,aa;
     Ptr<ID3D11Buffer> uniform;Ptr<ID3D11SamplerState> linear,point;
     Texture frames[2], grid1,grid2,generated,residuals;int index=0,count=0,w=0,h=0,vw=0,vh=0;
+    Texture upscaled; // allocated only for the two-pass FSR path
     bool motionReady=false;double pixelAspect=1;
     explicit Data(HWND wnd):window(wnd) {
         D3D_FEATURE_LEVEL chosen{};D3D_FEATURE_LEVEL levels[]={D3D_FEATURE_LEVEL_11_0};
@@ -136,7 +155,7 @@ Gpu::PresentInfo Gpu::present(const VideoOptions& opt,Crop crop,double fraction,
     auto& g=*d;if(!g.count)return result;
     RECT rc{};if(!GetClientRect(g.window,&rc)||rc.right<=0||rc.bottom<=0)return result;
     if(rc.right!=g.vw||rc.bottom!=g.vh){
-        g.back.reset();ck(g.chain->ResizeBuffers(0,rc.right,rc.bottom,DXGI_FORMAT_UNKNOWN,0),"Resize back buffer");
+        g.upscaled={};g.back.reset();ck(g.chain->ResizeBuffers(0,rc.right,rc.bottom,DXGI_FORMAT_UNKNOWN,0),"Resize back buffer");
         Ptr<ID3D11Texture2D> buf;ck(g.chain->GetBuffer(0,__uuidof(ID3D11Texture2D),buf.ppv()),"Get back buffer");
         ck(g.d->CreateRenderTargetView(buf.get(),nullptr,g.back.put()),"Back buffer RTV");
         g.vw=rc.right;g.vh=rc.bottom;
@@ -181,13 +200,24 @@ Gpu::PresentInfo Gpu::present(const VideoOptions& opt,Crop crop,double fraction,
     u.controls[0]=opt.brightness;u.controls[1]=opt.contrast;u.controls[2]=opt.gamma;
     // Never apply sharpening on a native or shrinking output lattice.
     const bool useSr=opt.sr && !result.native1to1 && !minify;
-    if(useSr){
+    const bool useFsr=useSr && opt.sr==3;
+    if(useFsr){
+        g.shader(g.easu,"easuPS");g.shader(g.rcas,"rcasPS");
+        if(!g.upscaled.tex)g.upscaled=g.texture(g.vw,g.vh,DXGI_FORMAT_R8G8B8A8_UNORM,true);
+        g.pass(g.easu.get(),g.upscaled.rtv.get(),g.vw,g.vh,u,nullptr,input);
+        g.pass(g.rcas.get(),g.back.get(),g.vw,g.vh,u,nullptr,g.upscaled.srv.get());
+        result.srActive=true;
+    }else if(useSr){
         if(!g.residuals.tex)g.residuals=g.texture(g.w,g.h,DXGI_FORMAT_R16G16B16A16_FLOAT,true);
         g.shader(g.res,"resPS");g.shader(g.show,"showPS");g.pass(g.res.get(),g.residuals.rtv.get(),g.w,g.h,u,nullptr,input);
         u.controls[3]=opt.sr==1?.68f:1.f;
         result.srActive=true;
     }
-    g.pass(useSr?g.show.get():g.plain.get(),g.back.get(),g.vw,g.vh,u,nullptr,input,nullptr,useSr?g.residuals.srv.get():nullptr);
+    // Compile a separate optional pixel shader: the exact 1:1 passthrough
+    // shader has no AA branches or neighbour fetches after optimization.
+    result.edgeAAActive=opt.edgeAA && result.native1to1 && !opt.original && !opt.integerScale;
+    if(result.edgeAAActive)g.shader(g.aa,"aaPS");
+    if(!useFsr)g.pass(useSr?g.show.get():result.edgeAAActive?g.aa.get():g.plain.get(),g.back.get(),g.vw,g.vh,u,nullptr,input,nullptr,useSr?g.residuals.srv.get():nullptr);
     if(copy)*copy=g.copy();
     ck(g.chain->Present(0,0),"Present");
     return result;

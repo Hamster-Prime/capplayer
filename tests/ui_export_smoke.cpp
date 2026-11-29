@@ -53,36 +53,66 @@ static void ui(){
     w.setFullscreen(false);expect(!w.fullscreen(),"Restore");
     stable=bounds(w.hwnd());expect(EqualRect(&stable,&outer),"Restored window placement");
     capui::Status s;s.live=true;w.setStatus(s);
-    POINT was{},here{100,100};GetCursorPos(&was);ClientToScreen(w.hwnd(),&here);
-    SetCursorPos(here.x,here.y);SendMessageW(w.videoHost(),WM_MOUSEMOVE,0,MAKELPARAM(100,100));pump();
+    POINT was{};GetCursorPos(&was);
+    auto pointer=[&](int x,int y){
+        SetCursorPos(x,y);
+        // Use screen coordinates as an actual NC hit (drag surface) does.
+        SendMessageW(w.hwnd(),WM_NCMOUSEMOVE,HTCAPTION,MAKELPARAM(x,y));pump();
+    };
     HWND dock=FindWindowW(L"CapPlayer.Dock",L"悬浮功能栏");
     HWND title=FindWindowExW(w.hwnd(),nullptr,L"CapPlayer.Overlay",L"标题栏");
     HWND osd=FindWindowExW(w.hwnd(),nullptr,L"CapPlayer.Overlay",L"播放状态");
-    expect(dock&&GetWindow(dock,GW_OWNER)==w.hwnd()&&IsWindowVisible(dock),"Visible owned dock");
-    expect(title&&osd&&IsWindowVisible(title)&&IsWindowVisible(osd),"Hover title, border and OSD");
+    expect(dock&&title&&osd&&GetWindow(dock,GW_OWNER)==w.hwnd(),"Owned overlays exist");
+    auto clear=[&]{return !IsWindowVisible(dock)&&!IsWindowVisible(title)&&!IsWindowVisible(osd);};
+    SendMessageW(w.hwnd(),WM_ENTERSIZEMOVE,0,0);SendMessageW(w.hwnd(),WM_EXITSIZEMOVE,0,0);
+    pointer(outer.left+100,outer.top+105);expect(clear(),"Moving on video does not show controls");
+    LPARAM center=MAKELPARAM(outer.left+200,outer.top+120);
+    expect(SendMessageW(w.hwnd(),WM_NCHITTEST,0,center)==HTCAPTION&&
+        SendMessageW(w.videoHost(),WM_NCHITTEST,0,center)==HTTRANSPARENT,"Center delegates native drag to root");
+    expect(SendMessageW(w.hwnd(),WM_NCHITTEST,0,MAKELPARAM(outer.left+2,outer.top+60))==HTLEFT,"Edge is resizable");
+    pointer(outer.left+100,outer.top+20);
+    expect(IsWindowVisible(dock)&&IsWindowVisible(title)&&IsWindowVisible(osd),"Top zone reveals chrome");
     expect(GetWindowRgn(dock,shape)!=ERROR&&!PtInRegion(shape,3,3),"Pill-shaped dock");
     MONITORINFO mi{sizeof(mi)};GetMonitorInfoW(MonitorFromWindow(w.hwnd(),MONITOR_DEFAULTTONEAREST),&mi);
     RECT dr=bounds(dock);
     expect(std::abs((dr.left+dr.right)-(outer.left+outer.right))<=2,"Horizontally centered dock");
     if(outer.bottom+40<mi.rcWork.bottom)
         expect(dr.top<outer.bottom&&dr.bottom>outer.bottom&&(dr.top+dr.bottom)/2<outer.bottom,"Pill straddles lower edge");
-    LPARAM titlePoint=MAKELPARAM(outer.left+100,outer.top+20);
-    expect(SendMessageW(w.hwnd(),WM_NCHITTEST,0,titlePoint)==HTCAPTION,"Hover title is draggable");
-    expect(SendMessageW(w.hwnd(),WM_NCHITTEST,0,MAKELPARAM(outer.left+2,outer.top+60))==HTLEFT,"Edge is resizable");
-    // Test a real idle timeout with the pointer still over the playing video.
     Sleep(3100);SendMessageW(w.hwnd(),WM_TIMER,1,0);
-    expect(!IsWindowVisible(dock)&&!IsWindowVisible(title)&&!IsWindowVisible(osd),"Idle hides all playback overlays");
-    SendMessageW(w.videoHost(),WM_MOUSEMOVE,0,MAKELPARAM(100,100));
-    expect(!IsWindowVisible(dock),"Synthetic move at stationary cursor does not reopen dock");
-    SetCursorPos(here.x+1,here.y);SendMessageW(w.videoHost(),WM_MOUSEMOVE,0,MAKELPARAM(101,100));
-    expect(IsWindowVisible(dock)&&IsWindowVisible(title),"Movement wakes overlays");
+    expect(IsWindowVisible(title)&&IsWindowVisible(dock),"Stationary pointer on title keeps controls");
     POINT middle{(dr.left+dr.right)/2,(dr.top+dr.bottom)/2};
-    SetCursorPos(middle.x,middle.y);SendMessageW(w.videoHost(),WM_MOUSELEAVE,0,0);
-    expect(IsWindowVisible(dock),"Crossing to owned dock does not hide it");
-    SendMessageW(dock,WM_LBUTTONUP,0,MAKELPARAM(30,20));expect(last==capui::Action::Snapshot,"Screenshot action");
+    pointer(middle.x,middle.y);SendMessageW(w.videoHost(),WM_MOUSELEAVE,0,0);
+    Sleep(3100);SendMessageW(w.hwnd(),WM_TIMER,1,0);
+    expect(IsWindowVisible(title)&&IsWindowVisible(dock),"Stationary pointer on dock keeps controls");
+    SendMessageW(dock,WM_LBUTTONDOWN,0,MAKELPARAM(30,20));SendMessageW(dock,WM_LBUTTONUP,0,MAKELPARAM(30,20));
+    expect(last==capui::Action::Snapshot,"Screenshot action");
+    pointer(outer.left+100,outer.top+103);Sleep(3100);
+    pointer(outer.left+101,outer.top+104);SendMessageW(w.hwnd(),WM_TIMER,1,0);
+    expect(clear(),"Motion on video does not postpone idle hide");
+    pointer(middle.x,outer.bottom-2);
+    expect(clear()&&SendMessageW(w.hwnd(),WM_NCHITTEST,0,MAKELPARAM(middle.x,outer.bottom-2))==HTBOTTOM,
+        "Hidden dock never takes bottom resize handle");
+    pointer(middle.x,dr.top+8);expect(IsWindowVisible(dock),"Hidden dock can be revealed from its in-window zone");
+
+    // During the native size/move loop even a hotspot crossed as it moves
+    // underneath the cursor must not show the dock, caption or information.
+    auto opt=w.options();opt.persistentInfo=true;w.setOptions(opt);
+    HWND toast=FindWindowExW(w.hwnd(),nullptr,L"CapPlayer.Overlay",L"操作提示");w.presentMessage(L"截图测试");
+    expect(IsWindowVisible(toast),"Action toast visible before drag");
+    SendMessageW(w.hwnd(),WM_ENTERSIZEMOVE,0,0);expect(clear(),"Entering drag hides all chrome including pinned OSD");
+    expect(!IsWindowVisible(toast),"Dragging suspends visible toast");
+    w.presentMessage(L"测试完成");expect(!IsWindowVisible(toast),"No new toast during resize");
+    for(int k=0;k<3;++k){
+        pointer(outer.left+120+k,outer.top+18);SendMessageW(w.hwnd(),WM_TIMER,1,0);expect(clear(),"No overlay flicker in modal drag");
+    }
+    SendMessageW(w.hwnd(),WM_EXITSIZEMOVE,0,0);
+    SendMessageW(w.hwnd(),WM_NCMOUSEMOVE,HTCAPTION,MAKELPARAM(outer.left+122,outer.top+18));
+    expect(!IsWindowVisible(title)&&!IsWindowVisible(dock)&&IsWindowVisible(osd),"Pinned OSD alone resumes after drag");
+    pointer(outer.left+130,outer.top+122);expect(IsWindowVisible(osd)&&!IsWindowVisible(dock),"Pin never reveals toolbar");
+    opt.persistentInfo=false;w.setOptions(opt);expect(clear(),"Disabling pin restores clean video");
     if(outer.top>mi.rcWork.top+5){
-        SetCursorPos(outer.left+100,outer.top-4);SendMessageW(dock,WM_MOUSELEAVE,0,0);
-        expect(!IsWindowVisible(dock)&&!IsWindowVisible(title)&&!IsWindowVisible(osd),"Player leave hides overlays immediately");
+        pointer(outer.left+120,outer.top+19);SetCursorPos(outer.left+100,outer.top-4);SendMessageW(dock,WM_MOUSELEAVE,0,0);
+        expect(clear(),"Player leave hides overlays immediately");
     }
     DeleteObject(shape);SetCursorPos(was.x,was.y);
     SendMessageW(w.hwnd(),WM_KEYDOWN,'M',0);expect(w.options().mute,"Mute shortcut");
@@ -92,8 +122,47 @@ static void ui(){
     HWND cancel=FindWindowExW(form,nullptr,L"BUTTON",L"取消");expect(cancel!=nullptr,"Cancel button");
     auto footer=bounds(cancel);RECT client{};GetClientRect(form,&client);MapWindowPoints(form,nullptr,(POINT*)&client,2);
     expect(footer.bottom<=client.bottom&&footer.right<=client.right,"Settings footer remains within client at higher DPI");
-    SendMessageW(form,WM_CLOSE,0,0);expect(!IsWindowVisible(form),"Settings closed");
-    w.destroy();puts("PASS UI: borderless, rounded corners, stable HWND, hit tests, edge dock, leave/idle, fullscreen, actions");
+    HWND pin=FindWindowExW(form,nullptr,L"BUTTON",L"常显视频信息（不展开工具栏）");
+    HWND apply=FindWindowExW(form,nullptr,L"BUTTON",L"应用并关闭");
+    expect(pin&&apply&&!w.options().persistentInfo,"Pinned telemetry setting defaults off");
+    SendMessageW(pin,BM_CLICK,0,0);SendMessageW(apply,BM_CLICK,0,0);
+    expect(!IsWindowVisible(form)&&w.options().persistentInfo&&IsWindowVisible(osd),"Apply telemetry setting");
+    // Mock adapter identity only. The experimental entry must persist without
+    // ever being mapped to an actual GPU pass, including on non-NVIDIA cards.
+    w.setAdapterVendor(0x10de);
+    SendMessageW(w.hwnd(),WM_KEYDOWN,VK_F2,0);
+    HWND quality=nullptr;
+    for(HWND cb=nullptr;(cb=FindWindowExW(form,cb,L"COMBOBOX",nullptr));){
+        if(SendMessageW(cb,CB_FINDSTRINGEXACT,-1,(LPARAM)L"AMD FSR 1.0 · EASU + RCAS")!=CB_ERR){quality=cb;break;}
+    }
+    expect(quality!=nullptr,"FSR combo present");
+    auto selectSr=[&](int id){
+        int count=(int)SendMessageW(quality,CB_GETCOUNT,0,0);
+        for(int i=0;i<count;++i)if(SendMessageW(quality,CB_GETITEMDATA,i,0)==id){
+            SendMessageW(quality,CB_SETCURSEL,i,0);
+            SendMessageW(form,WM_COMMAND,MAKEWPARAM(GetDlgCtrlID(quality),CBN_SELCHANGE),(LPARAM)quality);
+            return true;
+        }
+        return false;
+    };
+    expect(selectSr(capui::sr::Dlss5Experiment),"NVIDIA has selectable DLSS 5 experiment");
+    expect(FindWindowExW(form,nullptr,L"STATIC",L"DLSS 5 实验模式：本版未集成神经渲染运行库；不执行超分，不加载第三方 DLL。")!=nullptr,
+        "Selecting experiment explains runtime unavailability");
+    SendMessageW(apply,BM_CLICK,0,0);
+    expect(w.options().superResolution&&w.options().srQuality==capui::sr::Dlss5Experiment&&
+        capui::sr::backend(true,w.options().srQuality)==0,"Experiment cannot run an unrelated GPU algorithm");
+    for(auto vendor:{0x8086,0x1002}){
+        w.setAdapterVendor(vendor);SendMessageW(w.hwnd(),WM_KEYDOWN,VK_F2,0);
+        if(vendor==0x8086)expect(!w.options().superResolution,"Changing GPU does not silently enable FSR");
+        expect(SendMessageW(quality,CB_GETCOUNT,0,0)==2&&!selectSr(capui::sr::Dlss5Experiment)&&selectSr(capui::sr::Fsr1),
+            "Intel and AMD offer only off and FSR");
+        SendMessageW(apply,BM_CLICK,0,0);
+        expect(w.options().srQuality==capui::sr::Fsr1&&capui::sr::backend(w.options().superResolution,w.options().srQuality)==3,
+            "Vendor-filtered combo retains FSR backend ID");
+    }
+    SendMessageW(w.hwnd(),WM_KEYDOWN,VK_F2,0);SendMessageW(form,WM_CLOSE,0,0);
+    expect(!IsWindowVisible(form),"Settings closed");
+    w.destroy();puts("PASS UI: borderless, rounded corners, stable HWND, drag hit tests, hotspot hold/leave/idle, drag suppression, pinned info, fullscreen, actions");
 }
 static void png(){
     auto f=pattern();auto name=tempName(L".png");

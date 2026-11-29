@@ -1,4 +1,5 @@
 #include "../src/video_core.h"
+#include "../src/capture_mode.h"
 #include <cmath>
 #include <cstdio>
 #include <vector>
@@ -6,6 +7,28 @@
 using namespace cap::detail;
 #define CHECK(expr) do{if(!(expr)){std::fprintf(stderr,"failed at %d: %s\n",__LINE__,#expr);return 1;}}while(0)
 int main(){
+    // Same advertised HDMI geometry/cadence can be offered in several
+    // native transports. Prefer progressive and finer chroma, not USB
+    // enumeration order. An explicit native mode index still wins.
+    using cap::Scan;
+    const std::vector<cap::Mode> modes{
+        {17,1920,1080,60.,L"NV12",Scan::Interlaced},
+        {12,1920,1080,60.,L"NV12",Scan::Unknown},
+        {11,1920,1080,60.,L"MJPG",Scan::Progressive},
+        {9,1920,1080,59.94,L"NV12",Scan::Progressive},
+        {8,1920,1080,59.94,L"YUY2",Scan::Progressive},
+        {7,1920,1080,59.94,L"RGB32",Scan::Progressive},
+        {6,1280,720,60.,L"RGB32",Scan::Progressive},
+        {5,1920,1080,30.,L"RGB32",Scan::Progressive},
+    };
+    CHECK(selectMode(modes,-1)->index==7);
+    CHECK(selectMode(modes,17)->index==17);
+    CHECK(selectMode(modes,999)->index==7);
+    CHECK(modeRank(modes[4])>modeRank(modes[3]));
+    CHECK(modeRank(modes[3])>modeRank(modes[2]));
+    CHECK(modeRank(modes[2])>modeRank(modes[1]));
+    CHECK(modeRank(modes[2])>modeRank(modes[0]));
+    std::vector<cap::Mode> empty;CHECK(selectMode(empty,-1)==empty.end());
     int w=160,h=96;
     std::vector<uint8_t> image(w*h*4);
     auto fill=[&](int l,int t,int r,int b,uint8_t video,uint8_t black=0){

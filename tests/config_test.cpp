@@ -18,9 +18,10 @@ static std::wstring firstChild(const std::wstring& parent){
 int main(){
     Sandbox temp;app::Config configs(temp.key);
     std::wstring card=L"\\\\?\\usb#VID_测试&AA]\\nested";auto o=configs.load(card,L"主机 / Switch");
-    CHECK(!o.superResolution&&!o.frameGeneration&&!o.cover&&o.profile==L"主机 / Switch");
+    CHECK(!o.superResolution&&!o.frameGeneration&&!o.cover&&!o.persistentInfo&&!o.edgeAA&&o.profile==L"主机 / Switch");
     o.volume=.725f;o.modeIndex=5;o.nightMode=true;o.mute=true;o.inputId=L"端点|1";o.outputId=L"2";
     o.cropLeft=-7;o.gamma=.85f;o.superResolution=true;o.frameGeneration=true;o.targetFps=144;
+    o.edgeAA=true;o.persistentInfo=true;o.srQuality=capui::sr::Dlss5Experiment;
     CHECK(configs.save(o));
     auto profilePath=firstChild(firstChild(temp.key+L"\\Devices"));CHECK(!profilePath.empty());
     // Reproduce an actual 0.1.0 profile: it wrote cover=1 even for users who
@@ -35,6 +36,8 @@ int main(){
     auto check=configs.load(card,o.profile);
     CHECK(check.frameGeneration&&check.superResolution&&check.targetFps==144&&check.cropLeft==-7&&check.mute);
     CHECK(check.nightMode&&check.modeIndex==5&&check.inputId==o.inputId&&check.outputId==o.outputId);
+    CHECK(check.srQuality==capui::sr::Dlss5Experiment&&capui::sr::backend(check.superResolution,check.srQuality)==0);
+    CHECK(check.edgeAA&&check.persistentInfo&&!tv.edgeAA&&!tv.persistentInfo);
     CHECK(fabs(check.gamma-.85)<.001&&fabs(check.volume-.725)<.001);
     auto other=configs.load(L"Other",o.profile);CHECK(!other.mute&&!other.frameGeneration&&!other.superResolution);
     CHECK(configs.folder(L"D:\\我的录像")&&configs.folder()==L"D:\\我的录像");

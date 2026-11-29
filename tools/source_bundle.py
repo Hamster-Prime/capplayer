@@ -3,8 +3,8 @@ from pathlib import Path
 from zipfile import ZipFile,ZIP_DEFLATED
 root=Path(__file__).resolve().parents[1]
 dst=root/'dist';dst.mkdir(exist_ok=True)
-include=['src','shaders','docs','tests','notices','packaging','cmake','tools','.github','CMakeLists.txt','README.md','.gitignore']
-with ZipFile(dst/'CapPlayer-0.1.1-source.zip','w',compression=ZIP_DEFLATED) as z:
+include=['src','shaders','docs','tests','notices','packaging','cmake','tools','.github','CMakeLists.txt','README.md','.gitignore','.gitattributes']
+with ZipFile(dst/'CapPlayer-0.1.2-source.zip','w',compression=ZIP_DEFLATED) as z:
     for part in include:
         path=root/part
         for file in sorted(path.rglob('*') if path.is_dir() else [path]):

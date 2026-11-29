@@ -18,9 +18,9 @@ constexpr wchar_t dockClass[]=L"CapPlayer.Dock";
 constexpr ULONGLONG idleMs=2900;
 constexpr int titleHeight=38, cornerDiameter=26;
 enum Id { Shot=101, Record, Sr, Flow, Mute, VolDown, VolUp, Full, Settings, Original,
-    Dev=201, Mode, Profile, SwitchProfile, Rescan, Osd, Input, Output, Exclusive, Level, Night,
+    Dev=201, Mode, Profile, SwitchProfile, Rescan, Osd, Info, Input, Output, Exclusive, Level, Night,
     Volume, Delay, AudioState, Quality, Target, AutoCrop, Raw, Pixel, Cover, Left, Top, Right, Bottom,
-    Brightness, Contrast, Gamma, Apply, Cancel, TabDev, TabVideo, TabAudio, Folder };
+    Brightness, Contrast, Gamma, Apply, Cancel, TabDev, TabVideo, TabAudio, Folder, EdgeAA, QualityNote };
 const Id dockIds[]={Shot,Record,Sr,Flow,Mute,VolDown,VolUp,Full,Settings};
 const wchar_t* dockTitles[]={L"截图",L"录制",L"超分",L"补帧",L"声音",L"−",L"＋",L"全屏",L"设置"};
 const int dockWidths[]={61,64,68,68,70,42,42,63,64};
@@ -103,9 +103,11 @@ struct Window::Impl {
     int formDpi=96;
     std::array<RECT,std::size(dockIds)> hit{};
     int page=0, hover=-1, captionHover=-1, captionPressed=-1, dpi=96;
-    bool sync=false;
+    bool sync=false, movingOrSizing=false, overControls=false, animations=true;
+    int dockPressed=-1;
+    ULONGLONG fadeStart=0;
     POINT lastMouse{LONG_MIN,LONG_MIN};
-    ULONGLONG lastActivity=0, expireToast=0;
+    ULONGLONG leftControls=0, expireToast=0;
     std::wstring toastMessage;
     explicit Impl(Window& w):win(w){}
     ~Impl(){DeleteObject(textFont);DeleteObject(strongFont);DeleteObject(titleFont);DeleteObject(formFont);DeleteObject(formStrong);DeleteObject(pageBrush);}
@@ -171,7 +173,7 @@ struct Window::Impl {
     void updateVisibility(){
         bool live=win.status_.live;
         ShowWindow(empty,live?SW_HIDE:SW_SHOWNOACTIVATE);
-        ShowWindow(win.osd_,live&&win.options_.showOsd&&win.menuVisible_?SW_SHOWNOACTIVATE:SW_HIDE);
+        ShowWindow(win.osd_,live&&!movingOrSizing&&(win.options_.persistentInfo||(win.options_.showOsd&&win.menuVisible_))?SW_SHOWNOACTIVATE:SW_HIDE);
     }
     void drawGlyph(HDC dc,int id,RECT slot,COLORREF fg){
         // Device-independent 24-unit glyphs, no symbol-font or icon-pack dependency.
@@ -232,7 +234,18 @@ struct Window::Impl {
             InflateRect(&inside,-px(1),-px(1));pill(dc,inside,surface);
             for(size_t i=0;i<hit.size();++i){
                 RECT r=hit[i];bool active=(dockIds[i]==Record&&s.recording)||(dockIds[i]==Sr&&s.srActive)||(dockIds[i]==Flow&&s.flowActive)||(dockIds[i]==Mute&&o.mute);
-                if((int)i==hover){auto over=r;InflateRect(&over,-px(2),-px(1));pill(dc,over,RGB(43,52,62));}
+                // Separate capture, enhancement, audio and window actions
+                // into quiet groups; use color *and* label/state for selection.
+                if(i==2||i==4||i==7){
+                    RECT rule{r.left,c.bottom/2-px(9),r.left+std::max(1,px(1)),c.bottom/2+px(9)};
+                    fill(dc,rule,RGB(66,78,89));
+                }
+                bool pressed=(int)i==dockPressed&&(int)i==hover;
+                if(active||(int)i==hover){
+                    auto over=r;InflateRect(&over,-px(3),-px(1));
+                    pill(dc,over,pressed?RGB(63,80,88):active?RGB(37,66,63):RGB(47,58,68));
+                }
+                if(pressed)OffsetRect(&r,0,px(1));
                 std::wstring label=dockTitles[i];
                 if(dockIds[i]==Record&&s.recording)label=L"停止";
                 if(dockIds[i]==Flow&&s.flowOverloaded)label=L"过载";
@@ -241,22 +254,28 @@ struct Window::Impl {
                 if(dockIds[i]==Mute && r.right-r.left<px(65))label=o.mute?L"静音":std::to_wstring((int)std::lround(o.volume*100))+L"%";
                 if(dockIds[i]==VolDown)label=L"减";
                 if(dockIds[i]==VolUp)label=L"加";
-                auto fg=active?mint:RGB(236,241,246);
+                auto fg=active?(dockIds[i]==Record?RGB(255,161,146):mint):RGB(236,241,246);
                 drawGlyph(dc,dockIds[i],r,fg);
                 RECT caption=r;caption.top=r.top+px(25);
                 draw(dc,textFont,fg,caption,label,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
-                if(active){RECT line{r.left+px(14),r.bottom-px(3),r.right-px(14),r.bottom-px(1)};fill(dc,line,mint);}
+
             }
         }else if(h==win.osd_){
-            fill(dc,c,surface);RECT line{px(10),px(4),c.right-px(8),px(27)};
-            std::wstring header=(s.recording?L"● 录制中  ·  ":L"")+s.mode+L"  ·  采集 "+number(s.sourceFps)+L" / 显示 "+number(s.presentFps)+L" fps";
-            draw(dc,strongFont,RGB(238,242,247),line,header);
-            line.top=px(27);line.bottom=c.bottom-px(4);
-            std::wstring detail=s.algorithm.empty()?L"无增强":s.algorithm;
-            if(s.srActive)detail+=o.srQuality==2?L" · 质量":L" · 均衡";
-            if(s.flowActive)detail+=L" · 目标 "+std::to_wstring(o.targetFps)+L" Hz";
-            detail+=L"   |   视频链路参考 "+number(s.videoDelayMs)+L" ms";
+            fill(dc,c,RGB(25,33,39));
+            // Each metric gets its own line. In particular a long algorithm
+            // name must not push the latency value off a narrow player.
+            RECT line{px(14),px(8),c.right-px(12),px(29)};
+            draw(dc,strongFont,mint,line,s.recording?L"视频信息   /   录制中":L"视频信息");
+            line.top=px(31);line.bottom=px(52);
+            draw(dc,strongFont,RGB(244,247,249),line,s.mode);
+            line.top=px(53);line.bottom=px(74);
+            draw(dc,textFont,muted,line,L"采集 "+number(s.sourceFps)+L" fps    /    呈现 "+number(s.presentFps)+L" fps");
+            line.top=px(75);line.bottom=px(96);
+            auto detail=s.algorithm.empty()?std::wstring(L"无超分 / 无补帧"):s.algorithm;
+            if(s.flowActive)detail+=L" · "+std::to_wstring(o.targetFps)+L" Hz";
             draw(dc,textFont,muted,line,detail);
+            line.top=px(97);line.bottom=px(118);
+            draw(dc,textFont,muted,line,L"视频链路参考   "+number(s.videoDelayMs)+L" ms（非端到端）");
         }else if(h==empty){
             fill(dc,c,surface);RECT line{px(18),px(10),c.right-px(12),px(34)};
             draw(dc,strongFont,mint,line,L"CAPPLAYER   /   采集监看");
@@ -306,9 +325,24 @@ struct Window::Impl {
         SetWindowPos(win.settings_,nullptr,x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE);
     }
     void createButton(HWND p,const wchar_t* text,int id,int x,int y,int w,int h,bool primary=false){
-        HWND b=CreateWindowExW(0,L"BUTTON",text,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON,
+        HWND b=CreateWindowExW(0,L"BUTTON",text,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,
             fp(x),fp(y),fp(w),fp(h),p,(HMENU)(INT_PTR)id,win.instance_,nullptr);
         formControl(b,x,y,w,h,primary);
+    }
+    bool drawButton(const DRAWITEMSTRUCT& d){
+        if(d.CtlType!=ODT_BUTTON)return false;
+        int id=int(d.CtlID);
+        const bool selected=id==Apply||id==TabDev+page,pressed=(d.itemState&ODS_SELECTED)!=0;
+        RECT r=d.rcItem;fill(d.hDC,r,paper);InflateRect(&r,-fp(1),-fp(1));
+        COLORREF bg=selected?(pressed?RGB(23,68,60):RGB(35,86,75)):
+                              (pressed?RGB(192,209,211):RGB(225,232,234));
+        pill(d.hDC,r,bg);
+        if(pressed)OffsetRect(&r,0,fp(1));
+        draw(d.hDC,selected?formStrong:formFont,selected?RGB(248,253,251):ink,r,getText(d.hwndItem),DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+        if((d.itemState&ODS_FOCUS)&&!(d.itemState&ODS_NOFOCUSRECT)){
+            InflateRect(&r,-fp(8),-fp(4));DrawFocusRect(d.hDC,&r);
+        }
+        return true;
     }
     HWND label(HWND p,const wchar_t* text,int x,int y,int w,int h,bool strong=false){
         HWND l=CreateWindowExW(0,L"STATIC",text,WS_CHILD|WS_VISIBLE,fp(x),fp(y),fp(w),fp(h),p,nullptr,win.instance_,nullptr);
@@ -356,16 +390,17 @@ struct Window::Impl {
         createButton(tab,L"切换 / 新建档",SwitchProfile,401,183,130,32);
         createButton(tab,L"刷新设备",Rescan,550,183,128,32);
         label(tab,L"采集设备会自动匹配并恢复上次的配置。若只更换同一张采集卡背后的 HDMI 源，驱动可能无法识别；请手动切换档名（如 Switch、电视盒子）。",24,234,650,64);
-        checkBox(tab,Osd,L"播放时显示状态（帧率 / 算法 / 延迟参考）",24,317,430,30);
+        checkBox(tab,Osd,L"悬停控件时显示视频信息",24,307,295,30);
+        checkBox(tab,Info,L"常显视频信息（不展开工具栏）",330,307,348,30);
         createButton(tab,L"保存目录…",Folder,24,373,119,32);
         label(tab,L"截图和录制保存在所选目录；首次保存时询问。",158,380,508,35);
         page=1;
         label(tab,L"实时画质",24,66,170,30,true);
-        label(tab,L"超分辨率",24,106,84,24);HWND q=combo(tab,Quality,117,101,221,300);
-        item(q,L"关闭");item(q,L"EdgeNet 2x · 均衡");item(q,L"EdgeNet 2x · 质量");
+        label(tab,L"超分辨率",24,106,84,24);combo(tab,Quality,117,101,221,300);
         label(tab,L"补帧目标",369,106,83,24);HWND t=combo(tab,Target,454,101,224,300);
         for(auto v:{L"关闭",L"60 Hz",L"120 Hz",L"144 Hz",L"240 Hz"})item(t,v);
-        label(tab,L"光流补帧需等待下一张不同的真实帧，通常约多 1 个源帧周期：30 fps 约 33 ms，60 fps 约 17 ms，另有计算和显示耗时。",24,140,650,54);
+        SetWindowLongPtrW(label(tab,L"",24,136,654,23),GWLP_ID,QualityNote);
+        label(tab,L"FlowFuse 块匹配光流补帧：约增加 1 个源帧（30 fps：33 ms；60 fps：17 ms）及计算耗时。",24,161,654,34);
         checkBox(tab,AutoCrop,L"自动去黑边",24,200,142,26);
         checkBox(tab,Raw,L"原始画面（不裁切）",172,200,178,26);
         checkBox(tab,Pixel,L"整数倍缩放",359,200,133,26);
@@ -374,6 +409,7 @@ struct Window::Impl {
         const wchar_t* edges[]={L"左",L"上",L"右",L"下"};
         for(int i=0;i<4;++i){label(tab,edges[i],24+i*157,289,34,25);edit(tab,Left+i,L"0",63+i*157,284,96,28);}
         label(tab,L"色彩微调",24,335,166,23,true);
+        checkBox(tab,EdgeAA,L"平滑斜边（仅 1:1；原画 / 整数缩放除外）",230,330,448,30);
         label(tab,L"亮度",24,381,63,27);edit(tab,Brightness,L"0.00",87,376,87,28);
         label(tab,L"对比度",226,381,75,27);edit(tab,Contrast,L"1.00",302,376,87,28);
         label(tab,L"伽马",449,381,55,27);edit(tab,Gamma,L"1.00",511,376,87,28);
@@ -395,13 +431,34 @@ struct Window::Impl {
         SendMessageW(h,CB_RESETCONTENT,0,0);item(h,L"自动（优先适合游玩的模式）");
         int n=0;for(size_t i=0;i<modes.size();++i){item(h,modes[i].second.c_str());if(modes[i].first==win.options_.modeIndex)n=(int)i+1;} choose(h,n);
     }
+    void updateQualityNote(){
+        HWND q=ctrl(Quality);
+        const int id=(int)SendMessageW(q,CB_GETITEMDATA,selected(q),0);
+        setText(ctrl(QualityNote),id==sr::Dlss5Experiment
+            ? L"DLSS 5 实验模式：本版未集成神经渲染运行库；不执行超分，不加载第三方 DLL。"
+            : id==sr::Fsr1 ? L"AMD FSR 1.0：空间超分（EASU + RCAS），仅放大时运行；不生成中间帧。"
+            : id==sr::Off ? L"超分已关闭；原生分辨率可在视频信息中核对。"
+            : L"EdgeNet 2×：本地轻量神经网络，仅在放大时运行。");
+    }
+    void syncQuality(){
+        HWND q=ctrl(Quality);SendMessageW(q,CB_RESETCONTENT,0,0);
+        const wchar_t* names[]={L"关闭",L"EdgeNet 2× · 均衡",L"EdgeNet 2× · 质量",L"AMD FSR 1.0 · EASU + RCAS",L"NVIDIA DLSS 5 · 实验（未运行）"};
+        int want=win.options_.superResolution?win.options_.srQuality:sr::Off;
+        for(int id=sr::Off;id<=sr::Dlss5Experiment;++id){
+            if(!sr::offered(win.vendor_,id))continue;
+            auto index=SendMessageW(q,CB_ADDSTRING,0,(LPARAM)names[id]);if(index<0)continue;
+            SendMessageW(q,CB_SETITEMDATA,index,id);
+            if(id==want)choose(q,(int)index);
+        }
+        updateQualityNote();
+    }
     void syncForm(){
         if(!win.settings_)return;
         sync=true;
         const auto& o=win.options_;
         fillList(ctrl(Dev),win.devices_,o.deviceId,L"自动选择视频设备");syncModes();
-        setText(ctrl(Profile),o.profile);check(ctrl(Osd),o.showOsd);
-        choose(ctrl(Quality),o.superResolution?(o.srQuality==2?2:1):0);
+        setText(ctrl(Profile),o.profile);check(ctrl(Osd),o.showOsd);check(ctrl(Info),o.persistentInfo);check(ctrl(EdgeAA),o.edgeAA);
+        syncQuality();
         choose(ctrl(Target),!o.frameGeneration?0:o.targetFps==60?1:o.targetFps==144?3:o.targetFps==240?4:2);
         check(ctrl(AutoCrop),o.autoCrop);check(ctrl(Raw),o.original);check(ctrl(Pixel),o.integerScale);check(ctrl(Cover),o.cover);
         setText(ctrl(Left),std::to_wstring(o.cropLeft));setText(ctrl(Top),std::to_wstring(o.cropTop));
@@ -436,9 +493,9 @@ struct Window::Impl {
             switchPage(0);MessageBoxW(win.settings_,L"请先点击“切换 / 新建档”，再编辑此档的设置。",L"配置档",MB_OK);return false;
         }
         int mode=selected(ctrl(Mode))-1;next.modeIndex=mode>=0&&(size_t)mode<modes.size()?modes[mode].first:-1;
-        next.showOsd=checked(ctrl(Osd));
-        int q=selected(ctrl(Quality)),t=selected(ctrl(Target));int targets[]={0,60,120,144,240};
-        next.superResolution=q>0;if(q>0)next.srQuality=q;
+        next.showOsd=checked(ctrl(Osd));next.persistentInfo=checked(ctrl(Info));next.edgeAA=checked(ctrl(EdgeAA));
+        int q=(int)SendMessageW(ctrl(Quality),CB_GETITEMDATA,selected(ctrl(Quality)),0),t=selected(ctrl(Target));int targets[]={0,60,120,144,240};
+        next.superResolution=q>0 && sr::offered(win.vendor_,q);if(next.superResolution)next.srQuality=q;
         next.frameGeneration=t>0;if(t>0&&t<5)next.targetFps=targets[t];
         next.autoCrop=checked(ctrl(AutoCrop));next.original=checked(ctrl(Raw));next.integerScale=checked(ctrl(Pixel));next.cover=checked(ctrl(Cover));
         double val;
@@ -457,36 +514,74 @@ struct Window::Impl {
         if(!readNumber(Delay,-500,500,val,true))return false;
         next.audioDelayMs=(int)val;win.setOptions(next);win.notify(Action::ApplyOptions);return true;
     }
-    bool pointerInside()const {
-        POINT p{};if(!GetCursorPos(&p))return false;
+    // Hit-test in screen pixels, including the dock's visible portion outside
+    // the player. A hidden dock may only be awakened from *inside* the player.
+    // The one-pixel side border and the resize handles are not reveal zones.
+    bool insidePlayer(POINT p)const {
         HWND h=WindowFromPoint(p);
-        // Owned popup dock deliberately straddles the window edge. Do not
-        // dismiss it while crossing between its protruding half and the video.
         return h && (h==win.root_||IsChild(win.root_,h)||h==win.menu_||h==tooltip);
     }
-    void activity(){
-        if(IsIconic(win.root_))return;
-        lastActivity=GetTickCount64();win.showMenu(true);
+    bool hotAt(POINT p)const {
+        if(!win.menu_||!insidePlayer(p))return false;
+        // A hidden dock is positioned over the lower edge to make it easy to
+        // reveal, but that rectangle must never steal a native resize handle.
+        // Once the chrome is visible its own hit-test remains authoritative.
+        if(!win.menuVisible_ && edgeAt(p)!=HTCLIENT)return false;
+        RECT dock{};GetWindowRect(win.menu_,&dock);
+        if(PtInRect(&dock,p)){
+            POINT q=p;ScreenToClient(win.menu_,&q);
+            const int r=(dock.bottom-dock.top)/2;
+            const int cx=std::clamp(int(q.x),r,std::max(r,int(dock.right-dock.left)-r));
+            if((q.x-cx)*(q.x-cx)+(q.y-r)*(q.y-r)<=r*r)return true;
+        }
+        if(edgeAt(p)!=HTCLIENT)return false;
+        RECT player{};GetWindowRect(win.root_,&player);
+        return PtInRect(&player,p)&&p.y<player.top+px(titleHeight);
+    }
+    void observe(POINT p,bool mayReveal) {
+        if(movingOrSizing||IsIconic(win.root_))return;
+        if(!insidePlayer(p)){
+            overControls=false;win.showMenu(false);return;
+        }
+        bool hot=hotAt(p);
+        if(hot&&mayReveal)win.showMenu(true);
+        if(overControls&&!hot)leftControls=GetTickCount64();
+        overControls=hot;
     }
     void pointerMove(HWND h,LPARAM lp,bool nc=false) {
         TRACKMOUSEEVENT t{sizeof(t),DWORD(TME_LEAVE|(nc?TME_NONCLIENT:0)),h,0};TrackMouseEvent(&t);
         POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};if(!nc)ClientToScreen(h,&p);
-        // Hiding a child under a stationary cursor synthesizes a WM_MOUSEMOVE
-        // for the uncovered surface. Only actual displacement may wake chrome.
-        if(p.x==lastMouse.x&&p.y==lastMouse.y)return;
-        lastMouse=p;activity();
+        // Only actual movement can reveal controls. Window re-layout can send
+        // a synthetic WM_MOUSEMOVE to the newly uncovered video surface.
+        bool moved=p.x!=lastMouse.x||p.y!=lastMouse.y;lastMouse=p;observe(p,moved);
     }
     void checkLeave(){
-        if(pointerInside())return;
-        lastMouse={LONG_MIN,LONG_MIN};win.showMenu(false);
+        POINT p{};if(GetCursorPos(&p))observe(p,false);
+    }
+    void beginMoveSize(){
+        movingOrSizing=true;overControls=false;win.showMenu(false);
+        if(toast)ShowWindow(toast,SW_HIDE);
+        updateVisibility();
+    }
+    void endMoveSize(){
+        movingOrSizing=false;GetCursorPos(&lastMouse);updateVisibility();
+        if(expireToast>GetTickCount64())ShowWindow(toast,SW_SHOWNOACTIVATE);
+    }
+    void animateDock(){
+        if(!fadeStart||!win.menuVisible_)return;
+        float t=std::min(1.f,float(GetTickCount64()-fadeStart)/128.f);
+        float eased=1.f-(1.f-t)*(1.f-t);
+        SetLayeredWindowAttributes(win.menu_,0,BYTE(60+195*eased),LWA_ALPHA);
+        if(t>=1.f){fadeStart=0;KillTimer(win.root_,2);}
     }
     void command(int id,int event){
         auto& o=win.options_;
-        if(id!=Dev && event!=BN_CLICKED)return;
+        if(id!=Dev && id!=Quality && event!=BN_CLICKED)return;
         switch(id){
         case Shot:win.notify(Action::Snapshot);break;
         case Record:win.notify(Action::ToggleRecord);break;
-        case Sr:o.superResolution=!o.superResolution;win.notify(Action::ToggleSuperResolution);break;
+        case Sr:o.superResolution=!o.superResolution;win.notify(Action::ToggleSuperResolution);
+            if(o.superResolution&&o.srQuality==sr::Dlss5Experiment)win.presentMessage(L"DLSS 5 实验模式：尚未接入运行库，超分未运行。");break;
         case Flow:o.frameGeneration=!o.frameGeneration;win.notify(Action::ToggleFrameGeneration);break;
         case Mute:o.mute=!o.mute;win.notify(Action::ToggleMute);break;
         case VolDown:case VolUp:o.volume=std::clamp(o.volume+(id==VolUp?.05f:-.05f),0.f,1.f);win.notify(Action::ApplyOptions);break;
@@ -497,18 +592,22 @@ struct Window::Impl {
         case SwitchProfile:selectDevice(false);break;
         case Rescan:win.notify(Action::Refresh);break;
         case Folder:win.notify(Action::ChooseFolder);break;
-        case Apply:if(!applyForm())return;[[fallthrough]];
+        case Quality:if(!sync&&event==CBN_SELCHANGE)updateQualityNote();break;
+        case Apply:if(!applyForm())return;
+            if(o.superResolution&&o.srQuality==sr::Dlss5Experiment)win.presentMessage(L"已选择 DLSS 5 实验模式；本版未运行 DLSS，超分关闭。");
+            [[fallthrough]];
         case Cancel:ShowWindow(win.settings_,SW_HIDE);SetFocus(win.root_);break;
         case TabDev:case TabVideo:case TabAudio:switchPage(id-TabDev);break;
         default:return;
         }
-        if(pointerInside())activity();else checkLeave();
+        checkLeave();
         if(win.menu_)InvalidateRect(win.menu_,nullptr,FALSE);
     }
     void updateToast(const std::wstring& t) {
         if(!toast || !win.root_)return;
         toastMessage=t;expireToast=GetTickCount64()+3800;
-        SetWindowPos(toast,HWND_TOP,0,0,0,0,SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+        SetWindowPos(toast,HWND_TOP,0,0,0,0,SWP_NOSIZE|SWP_NOMOVE|SWP_NOACTIVATE|
+                     (movingOrSizing?SWP_HIDEWINDOW:SWP_SHOWWINDOW));
         InvalidateRect(toast,nullptr,FALSE);
     }
     void setupTips(){
@@ -518,7 +617,7 @@ struct Window::Impl {
         if(!tooltip)return;
         SendMessageW(tooltip,TTM_SETMAXTIPWIDTH,0,240);
         static const wchar_t* tips[]={L"将当前画面保存为 PNG（不含 OSD）",L"录制原始游玩片段（再次点击停止）",
-            L"实时超分：关闭/均衡/质量",L"光流补帧：关闭或选择目标刷新率",L"静音/取消静音",L"减小音量",
+            L"开关配置档选定的超分算法（仅放大时生效）",L"光流补帧：关闭或选择目标刷新率",L"静音/取消静音",L"减小音量",
             L"增大音量",L"全屏游玩（F11）",L"视频、裁切、音频与同步设置"};
         for(size_t k=0;k<std::size(dockIds);++k){
             TOOLINFOW ti{}; ti.cbSize=sizeof(ti);ti.uFlags=TTF_SUBCLASS;
@@ -566,13 +665,14 @@ bool Window::create(HINSTANCE h,const std::wstring& title){
     impl_->toast=pane(panelClass,L"操作提示");title_=pane(panelClass,L"标题栏");
     // A child cannot extend past its parent's clip rectangle. A non-activating
     // owned popup can, without adding a single row to the video/swap chain.
-    menu_=CreateWindowExW(WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,dockClass,L"悬浮功能栏",WS_POPUP,
+    menu_=CreateWindowExW(WS_EX_LAYERED|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,dockClass,L"悬浮功能栏",WS_POPUP,
         0,0,10,10,root_,nullptr,instance_,this);
     if(!video_||!menu_||!osd_||!title_||!impl_->empty||!impl_->toast){destroy();return false;}
-    impl_->setupTips();
+    BOOL animate=TRUE;SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&animate,0);impl_->animations=animate!=FALSE;
+    SetLayeredWindowAttributes(menu_,0,255,LWA_ALPHA);impl_->setupTips();
     ShowWindow(video_,SW_SHOWNA);layout();impl_->updateVisibility();
     ShowWindow(root_,SW_SHOW);UpdateWindow(root_);
-    if(impl_->pointerInside()){GetCursorPos(&impl_->lastMouse);impl_->activity();}
+    if(GetCursorPos(&impl_->lastMouse))impl_->observe(impl_->lastMouse,true);
     SetTimer(root_,1,500,nullptr);return true;
 }
 void Window::layout(){
@@ -582,7 +682,7 @@ void Window::layout(){
     if(!w||!h)return;
     const auto px=[&](int a){return impl_->px(a);};
     SetWindowPos(video_,HWND_BOTTOM,0,0,w,h,SWP_NOACTIVATE);
-    int ow=std::max(1,std::min(w-px(24),px(680))), oh=px(58);
+    int ow=std::max(1,std::min(w-px(24),px(470))), oh=px(122);
     SetWindowPos(osd_,HWND_TOP,px(12),px(titleHeight+8),ow,oh,SWP_NOACTIVATE);
     roundRegion(osd_,ow,oh,px(13));
     int ew=std::max(1,std::min(w-px(18),px(440))), eh=std::min(h,px(142));
@@ -614,8 +714,17 @@ void Window::positionDock(){
     SetWindowPos(menu_,nullptr,x,y,dw,dh,SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOOWNERZORDER);
     if(prev.right-prev.left!=dw||prev.bottom-prev.top!=dh)impl_->layoutDock();
 }
+void Window::setAdapterVendor(unsigned vendor){
+    vendor_=vendor;setOptions(options_);
+}
 void Window::setOptions(const Options&o){
     options_=o;
+    // A profile can survive moving the disk to a different computer. Never
+    // substitute a different enhancement silently after a GPU change.
+    if(options_.srQuality==sr::Off||!sr::offered(vendor_,options_.srQuality)){
+        options_.superResolution=false;
+        options_.srQuality=sr::fsrOnly(vendor_)?sr::Fsr1:sr::EdgeBalanced;
+    }
     if(!menu_)return;
     if(settings_)impl_->syncForm();
     InvalidateRect(menu_,nullptr,FALSE);impl_->updateVisibility();
@@ -628,7 +737,7 @@ void Window::setStatus(const Status&s){
     if(!menu_)return;
     if(changedState){impl_->updateVisibility();InvalidateRect(impl_->empty,nullptr,FALSE);}
     if(changedDock)InvalidateRect(menu_,nullptr,FALSE);
-    if(menuVisible_&&s.live&&options_.showOsd)InvalidateRect(osd_,nullptr,FALSE);
+    if(IsWindowVisible(osd_))InvalidateRect(osd_,nullptr,FALSE);
     if(audioChange&&settings_)setText(impl_->ctrl(AudioState),s.audioMessage);
 }
 void Window::setDevices(const Devices& d){
@@ -652,10 +761,15 @@ void Window::presentMessage(const std::wstring&t){impl_->updateToast(t);}
 void Window::showMenu(bool show){
     if(!menu_||menuVisible_==show)return;
     menuVisible_=show;
+    KillTimer(root_,2);impl_->fadeStart=0;
+    if(show&&impl_->animations){
+        impl_->fadeStart=GetTickCount64();
+        SetLayeredWindowAttributes(menu_,0,60,LWA_ALPHA);SetTimer(root_,2,16,nullptr);
+    }
     ShowWindow(menu_,show?SW_SHOWNOACTIVATE:SW_HIDE);
     ShowWindow(title_,show?SW_SHOWNOACTIVATE:SW_HIDE);
     if(!show){
-        impl_->hover=impl_->captionHover=-1;
+        impl_->hover=impl_->captionHover=impl_->dockPressed=-1;
         if(impl_->tooltip)SendMessageW(impl_->tooltip,TTM_POP,0,0);
     }
     impl_->updateVisibility();
@@ -681,7 +795,7 @@ void Window::setFullscreen(bool e){
 }
 void Window::destroy(){
     if(!root_)return;
-    KillTimer(root_,1);DestroyWindow(root_);
+    KillTimer(root_,1);KillTimer(root_,2);DestroyWindow(root_);
 }
 int Window::run(){
     MSG m{};int rc;
@@ -710,9 +824,14 @@ LRESULT CALLBACK Window::rootProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
         POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};int edge=i.edgeAt(p);
         if(edge!=HTCLIENT)return edge;
         ScreenToClient(h,&p);
-        if(self->menuVisible_&&!self->fullscreen_&&p.y>=0&&p.y<i.px(titleHeight)&&i.captionAt(p)<0)return HTCAPTION;
-        return HTCLIENT;
+        if(self->fullscreen_||(self->menuVisible_&&i.captionAt(p)>=0))return HTCLIENT;
+        // Let Windows do the entire native drag, including the drag threshold,
+        // capture, cross-monitor DPI changes and snap. Never move the D3D child.
+        return HTCAPTION;
     }
+    case WM_NCLBUTTONDBLCLK:if(wp==HTCAPTION){i.command(Full,0);return 0;}break;
+    case WM_ENTERSIZEMOVE:i.beginMoveSize();return 0;
+    case WM_EXITSIZEMOVE:i.endMoveSize();return 0;
     case WM_SIZE:if(wp==SIZE_MINIMIZED)self->showMenu(false);else self->layout();break;
     case WM_MOVE:self->positionDock();break;
     case WM_DPICHANGED:{
@@ -728,12 +847,14 @@ LRESULT CALLBACK Window::rootProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     case WM_MOUSEMOVE:i.pointerMove(h,lp);break;
     case WM_NCMOUSELEAVE:case WM_MOUSELEAVE:i.checkLeave();break;
     case WM_TIMER:
+        if(wp==2){i.animateDock();return 0;}
         if(wp!=1)break;
         {
             ULONGLONG now=GetTickCount64();
             if(self->menuVisible_){
-                if(!i.pointerInside())i.checkLeave();
-                else if(now-i.lastActivity>=idleMs)self->showMenu(false);
+                i.checkLeave();
+                if(!i.overControls&&GetCapture()!=self->menu_&&GetCapture()!=self->title_&&now>=i.leftControls&&now-i.leftControls>=idleMs)
+                    self->showMenu(false);
             }
             if(i.expireToast && now>=i.expireToast){ShowWindow(i.toast,SW_HIDE);i.expireToast=0;}
             self->notify(Action::Tick);
@@ -785,6 +906,7 @@ LRESULT CALLBACK Window::panelProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     case WM_EXITSIZEMOVE:if(h==self->settings_){RECT r{};GetWindowRect(h,&r);i.fitSettings(windowDpi(h),r,false);}break;
     case WM_MOUSEACTIVATE:if(h==self->menu_)return MA_NOACTIVATE;break;
     case WM_NCHITTEST:
+        if(h==self->osd_||h==i.empty||h==i.toast)return HTTRANSPARENT;
         if(h==self->title_){
             POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
             if(i.edgeAt(p)!=HTCLIENT)return HTTRANSPARENT;
@@ -792,6 +914,7 @@ LRESULT CALLBACK Window::panelProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
         }break;
     case WM_PAINT:i.paint(h);return 0;
     case WM_ERASEBKGND:return 1;
+    case WM_DRAWITEM:if(h==self->settings_&&lp&&i.drawButton(*(DRAWITEMSTRUCT*)lp))return TRUE;break;
     case WM_CTLCOLORSTATIC:case WM_CTLCOLORBTN:
         if(h==self->settings_){SetBkColor((HDC)wp,paper);SetTextColor((HDC)wp,ink);return (LRESULT)i.pageBrush;}break;
     case WM_COMMAND:
@@ -813,10 +936,16 @@ LRESULT CALLBACK Window::panelProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     case WM_LBUTTONDOWN:
         if(h==self->title_){
             i.captionPressed=i.captionAt({GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});
-            if(i.captionPressed>=0){SetCapture(h);i.activity();}
+            if(i.captionPressed>=0)SetCapture(h);
             return 0;
+        }
+        if(h==self->menu_){
+            i.dockPressed=i.indexAt({GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});
+            if(i.dockPressed>=0){SetCapture(h);InvalidateRect(h,nullptr,FALSE);}return 0;
         }break;
-    case WM_CAPTURECHANGED:if(h==self->title_)i.captionPressed=-1;break;
+    case WM_CAPTURECHANGED:
+        if(h==self->title_)i.captionPressed=-1;
+        if(h==self->menu_){i.dockPressed=-1;InvalidateRect(h,nullptr,FALSE);}break;
     case WM_LBUTTONUP:
         if(h==self->title_){
             int k=i.captionPressed;i.captionPressed=-1;
@@ -830,11 +959,12 @@ LRESULT CALLBACK Window::panelProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
             return 0;
         }
         if(h==self->menu_){
-            int index=i.indexAt({GET_X_LPARAM(lp),GET_Y_LPARAM(lp)});
-            if(index>=0)i.command(dockIds[index],0);
+            int index=i.indexAt({GET_X_LPARAM(lp),GET_Y_LPARAM(lp)}),pressed=i.dockPressed;
+            if(GetCapture()==h)ReleaseCapture();
+            if(index>=0&&index==pressed)i.command(dockIds[index],0);
             return 0;
         }
-        if(h==i.empty){self->openSettings();return 0;}break;
+        break;
     }
     return DefWindowProcW(h,msg,wp,lp);
 }
@@ -850,7 +980,7 @@ LRESULT CALLBACK Window::videoProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
         if(msg==WM_MOUSEMOVE){self->impl_->pointerMove(h,lp);return 0;}
         if(msg==WM_MOUSELEAVE){self->impl_->checkLeave();return 0;}
         if(msg==WM_LBUTTONDBLCLK){self->impl_->command(Full,0);return 0;}
-        if(msg==WM_LBUTTONDOWN){SetFocus(self->root_);self->impl_->activity();return 0;}
+        if(msg==WM_LBUTTONDOWN){SetFocus(self->root_);return 0;}
     }
     return DefWindowProcW(h,msg,wp,lp);
 }

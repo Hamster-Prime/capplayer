@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include "sr_modes.h"
 #include <functional>
 #include <string>
 #include <vector>
@@ -11,14 +12,19 @@ namespace capui {
 struct Options {
     std::wstring deviceId, inputId, outputId, profile=L"默认";
     bool showOsd=true;
+    // Keep the compact video telemetry visible even when the transient chrome
+    // (title bar and dock) is hidden.  This is opt-in; the default remains a
+    // completely unobstructed picture.
+    bool persistentInfo=false;
     int modeIndex = -1;
     bool superResolution = false;
-    int srQuality = 1; // 1 balanced, 2 quality
+    int srQuality = sr::EdgeBalanced; // stored preference (includes non-rendering experiment)
     bool frameGeneration = false;
     int targetFps = 120;
     bool autoCrop = true;
     bool original = false;
     bool integerScale = false;
+    bool edgeAA = false; // optional diagonal edge smoothing in native-pixel view
     // Keep the source fully visible by default.  "Cover" is an explicit opt-in
     // because cropping a dark/bright edge is destructive for a capture player.
     bool cover = false;
@@ -54,6 +60,7 @@ public:
     void destroy();
     HWND hwnd() const { return root_; }
     HWND videoHost() const { return video_; }
+    void setAdapterVendor(unsigned vendor);
     void setOptions(const Options& o);
     Options options() const { return options_; }
     void setStatus(const Status& s);
@@ -73,6 +80,7 @@ private:
     Status status_{};
     Callback callback_;
     std::vector<std::pair<std::wstring,std::wstring>> devices_;
+    unsigned vendor_=0;
     bool fullscreen_=false;
     WINDOWPLACEMENT restorePlacement_{sizeof(WINDOWPLACEMENT)};
     double aspect_=0;

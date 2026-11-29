@@ -80,6 +80,7 @@ std::vector<Mode> allModes(IMFSourceReader* r){
         std::wstring fmt;
         if(sub==MFVideoFormat_RGB32)fmt=L"RGB32";
         else if(sub==MFVideoFormat_RGB24)fmt=L"RGB24";
+        else if(sub==MFVideoFormat_ARGB32)fmt=L"ARGB32";
         else for(int b=0;b<4;++b){auto c=(sub.Data1>>(b*8))&255;fmt+=wchar_t(c>=32&&c<127?c:'?');}
         Scan scan=Scan::Unknown;
         switch(MFGetAttributeUINT32(mt.get(),MF_MT_INTERLACE_MODE,MFVideoInterlace_Unknown)){
@@ -92,12 +93,6 @@ std::vector<Mode> allModes(IMFSourceReader* r){
         modes.push_back({int(i),int(w),int(h),den?double(num)/den:0,fmt,scan});
     }
     return modes;
-}
-double score(const Mode& m){
-    double size=double(m.width)*m.height;
-    return std::min(m.fps,60.)*1e5 + std::min(size,1920.*1080)-std::max(0.,size-1920.*1080)*.25+
-           ((m.format==L"NV12"||m.format==L"YUY2")?1e4:0)+
-           (m.scan==Scan::Progressive?2e4:0);
 }
 struct Async final:IMFSourceReaderCallback{
     std::atomic<ULONG> refs{1};
@@ -197,8 +192,7 @@ void VideoPipeline::Impl::captureLoop(std::wstring id,int index){
         auto modes=allModes(reader.get());
         {std::lock_guard<std::mutex> lk(m);cachedModes=modes;}
         if(modes.empty())throw Failure{MF_E_INVALIDMEDIATYPE,L"没有支持的视频格式"};
-        auto choice=std::find_if(modes.begin(),modes.end(),[&](const auto& x){return x.index==index;});
-        if(choice==modes.end())choice=std::max_element(modes.begin(),modes.end(),[](auto& a,auto& b){return score(a)<score(b);});
+        auto choice=detail::selectMode(modes,index);
         auto stream=static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
         Ptr<IMFMediaType> native;ok(reader->GetNativeMediaType(stream,choice->index,native.put()),L"无法选择输入模式");
         Ptr<IMFSourceReaderEx> extended;
@@ -230,7 +224,7 @@ void VideoPipeline::Impl::captureLoop(std::wstring id,int index){
             throw Failure{MF_E_INVALIDMEDIATYPE,L"返回的视频尺寸、帧率或像素比例与所选模式不符"};
         }
         Geometry g=geometry(reader.get());
-        {std::lock_guard<std::mutex> lk(m);info.deviceId=attr(dev.activate.get(),MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK);info.deviceName=attr(dev.activate.get(),MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME); info.sourceFps=choice->fps;info.inputScan=choice->scan;info.status=L"等待 HDMI 信号";}
+        {std::lock_guard<std::mutex> lk(m);info.deviceId=attr(dev.activate.get(),MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK);info.deviceName=attr(dev.activate.get(),MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME); info.sourceFps=choice->fps;info.inputScan=choice->scan;info.inputFormat=choice->format;info.status=L"等待 HDMI 信号";}
         Clock::time_point measured=Clock::now();int frames=0;bool pending=false;
         while(!quit){
             if(!pending){ok(reader->ReadSample(stream,0,nullptr,nullptr,nullptr,nullptr),L"读取采集信号失败");pending=true;}
@@ -288,7 +282,7 @@ void VideoPipeline::Impl::renderLoop(){
         detail::Gpu gpu(hwnd);RenderTimer timer;FramePtr previous;
         uint64_t seen=0,rev=~uint64_t(0);
         detail::AutoCrop borders;
-        bool active=false,generatedRecently=false;int lastTarget=0,failedSr=0,failedFlow=0;
+        bool active=false,generatedRecently=false,failedAA=false;int lastTarget=0,failedSr=0,failedFlow=0;
         detail::FlowClock flowClock;detail::FlowBudget budget;
         auto wallMs=[](Clock::time_point t){return Ms(t.time_since_epoch()).count();};
         int requestedTarget=0;bool overloaded=false;
@@ -314,6 +308,8 @@ void VideoPipeline::Impl::renderLoop(){
             }
             auto now=Clock::now();RECT r{};GetClientRect(hwnd,&r);
             bool resized=r.right!=lastRect.right||r.bottom!=lastRect.bottom;lastRect=r;
+            if(!o.edgeAA)failedAA=false;
+            if(failedAA)o.edgeAA=false;
             if(o.sr!=failedSr)failedSr=0;
             if(o.targetFps!=failedFlow)failedFlow=0;
             if(failedSr)o.sr=0;
@@ -369,10 +365,10 @@ void VideoPipeline::Impl::renderLoop(){
             auto submitted=Clock::now();
             try { presentInfo=gpu.present(o,crop,t,take?&image:nullptr); }
             catch(const std::exception& e) {
-                if(!o.sr&&!o.targetFps)throw;
+                if(!o.sr&&!o.targetFps&&!o.edgeAA)throw;
                 // Preserve a working direct path if optional resources fail
                 // (e.g. a vendor shader/compiler error or allocation failure).
-                failedSr=o.sr;failedFlow=o.targetFps;o.sr=0;o.targetFps=0;
+                failedAA=o.edgeAA;failedSr=o.sr;failedFlow=o.targetFps;o.sr=0;o.targetFps=0;o.edgeAA=false;
                 active=false;generatedRecently=false;t=1;
                 presentInfo=gpu.present(o,crop,t,take?&image:nullptr);
                 std::string why=e.what();std::lock_guard<std::mutex> lk(m);
@@ -389,7 +385,7 @@ void VideoPipeline::Impl::renderLoop(){
                 // merely on the requested SR flag. A native 1:1/downsized
                 // view intentionally bypasses EdgeNet; reporting its request
                 // as enhancement would delay audio when no extra work ran.
-                if(!presentInfo.srActive&&!active) {
+                if(!presentInfo.srActive&&!presentInfo.edgeAAActive&&!active) {
                     directMs=directMeasured?.95*directMs+.05*elapsed:elapsed;
                     directMeasured=true;extraMs=0;
                 } else extraMs=.9*extraMs+.1*std::max(0.,elapsed-directMs);
@@ -409,14 +405,14 @@ void VideoPipeline::Impl::renderLoop(){
             if(!active)flowClock.reset();
             {
                 std::lock_guard<std::mutex> lk(m);
-                info.srActive=presentInfo.srActive;info.flowActive=active&&generatedRecently;info.holdMs=active?flowClock.period():0;info.flowOverloaded=overloaded;
+                info.srActive=presentInfo.srActive;info.runningSr=presentInfo.srActive?o.sr:0;info.flowActive=active&&generatedRecently;info.holdMs=active?flowClock.period():0;info.flowOverloaded=overloaded;
                 info.cropWidth=f->width-crop.l-crop.r;info.cropHeight=f->height-crop.t-crop.b;
                 info.viewWidth=int(std::lround(presentInfo.viewWidth));info.viewHeight=int(std::lround(presentInfo.viewHeight));
-                info.native1to1=presentInfo.native1to1;
+                info.native1to1=presentInfo.native1to1;info.edgeAAActive=presentInfo.edgeAAActive;
                 info.displayAspect=f->pixelAspect*info.cropWidth/info.cropHeight;
                 info.frameAgeMs=Ms(after-(o.targetFps?lastUnique:stamp)).count()+
                                 (active?(1.-t)*duration:0.);
-                info.enhancementMs=(presentInfo.srActive||active)?extraMs:0;
+                info.enhancementMs=(presentInfo.srActive||presentInfo.edgeAAActive||active)?extraMs:0;
                 double elapsed=Ms(after-measure).count();
                 if(elapsed>=1000){info.presentFps=presented*1000./elapsed;measure=after;presented=0;}
             }
@@ -464,7 +460,7 @@ void VideoPipeline::stop(){
 }
 void VideoPipeline::options(const VideoOptions& o){
     {std::lock_guard<std::mutex> lk(p->m);p->opts=o;p->opts.targetFps=o.targetFps?std::clamp(o.targetFps,30,240):0;
-     p->opts.sr=std::clamp(o.sr,0,2);p->opts.gamma=std::clamp(o.gamma,.5f,2.f);
+     p->opts.sr=std::clamp(o.sr,0,3);p->opts.gamma=std::clamp(o.gamma,.5f,2.f);
      ++p->revision;}
     SetEvent(p->dirty);
 }

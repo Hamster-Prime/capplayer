@@ -77,6 +77,39 @@ int main(int argc,char** argv){
         auto shown=gpu.present(o,{},1,&out);
         if(!out||out->pixels!=edges.pixels||!shown.native1to1||shown.srActive)
             throw std::runtime_error("native 1:1 texel mismatch");
+        {
+            // Known half-plane x-y>0.5. Full-area pixel coverage on the
+            // two steps is 1/8 and 7/8; compare the production GPU readback,
+            // not an implementation of the shader in the test.
+            auto diag=edges;
+            for(int dir:{-1,1}){
+                auto offset=[&](int x,int y){return (dir>0?x:w-1-x)-y-20;};
+                for(int y=0;y<h;++y)for(int x=0;x<w;++x)for(int ch=0;ch<3;++ch)
+                    diag.pixels[4*(x+y*w)+ch]=offset(x,y)>0?255:0;
+                gpu.upload(diag);o={};o.edgeAA=true;
+                shown=gpu.present(o,{},1,&out);
+                if(!shown.native1to1||!shown.edgeAAActive||shown.srActive)
+                    throw std::runtime_error("native diagonal AA not applied");
+                for(int y=1;y<h-1;++y)for(int x=1;x<w-1;++x){
+                    int d=offset(x,y),expected=d==0?32:d==1?223:d<0?0:255;
+                    if(std::abs(int(out->pixels[4*(x+y*w)])-expected)>1)
+                        throw std::runtime_error("diagonal coverage mismatch");
+                }
+                o.original=true;shown=gpu.present(o,{},1,&out);
+                if(shown.edgeAAActive||out->pixels!=diag.pixels)throw std::runtime_error("AA leaked into original mode");
+                o.original=false;o.integerScale=true;shown=gpu.present(o,{},1,&out);
+                if(shown.edgeAAActive||out->pixels!=diag.pixels)throw std::runtime_error("AA leaked into pixel-art mode");
+            }
+            // Preserve thin horizontal/vertical strokes and their corners.
+            for(int y=0;y<h;++y)for(int x=0;x<w;++x)for(int ch=0;ch<3;++ch)
+                diag.pixels[4*(x+y*w)+ch]=((x>=28&&x<=87&&(y==26||y==64))||
+                                      (y>=26&&y<=64&&(x==28||x==87)))?255:0;
+            gpu.upload(diag);o={};o.edgeAA=true;gpu.present(o,{},1,&out);
+            if(out->pixels!=diag.pixels)throw std::runtime_error("AA blurred thin UI edges");
+            gpu.upload(edges);gpu.present(o,{},1,&out);
+            if(out->pixels!=edges.pixels)throw std::runtime_error("AA blurred checkerboard");
+            o={};std::puts("native diagonal AA: analytic coverage and bypass / hard-edge guards pass");
+        }
         // An odd letterbox difference must not introduce a half-pixel shift.
         // Even if the saved profile requested cover and a crop, original view
         // exposes the whole input in an integer-aligned viewport.
@@ -151,6 +184,29 @@ int main(int argc,char** argv){
         gpu.present(o,{},1,&out);auto off=out;ppm(dir,"off",*out);
         o.sr=2;gpu.present(o,{},1,&out);ppm(dir,"sr",*out);
         if(mse(*out,*off)<.01)throw std::runtime_error("SR has no effect");
+        // AMD's two-pass path is independently selectable, is neither the
+        // unenhanced bilinear view nor EdgeNet, and clamps both pass borders.
+        auto edgeNet=out;
+        o.sr=3;shown=gpu.present(o,{},1,&out);
+        if(!shown.srActive || mse(*off,*out)<.1 || mse(*edgeNet,*out)<.1)
+            throw std::runtime_error("FSR no effect / wrong algorithm");
+        auto card=b;
+        for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+            bool keep=x>=8&&x<w-8&&y>=6&&y<h-6;
+            for(int c=0;c<3;++c)card.pixels[4*(x+y*w)+c]=keep?81+c*23:250;
+        }
+        gpu.upload(card);
+        shown=gpu.present(o,{8,6,8,6},1,&out);
+        auto v=cap::detail::layout(out->width,out->height,w-16,h-12,false,false,1);
+        for(int y=0;y<out->height;++y)for(int x=0;x<out->width;++x){
+            bool inside=x+.5>=v.x&&x+.5<v.x+v.w&&y+.5>=v.y&&y+.5<v.y+v.h;
+            for(int c=0;c<3;++c)if(std::abs(int(out->pixels[4*(x+y*out->width)+c])-(inside?81+c*23:0))>1)
+                throw std::runtime_error("FSR crop/letterbox borders leaked");
+        }
+        SetWindowPos(window,nullptr,0,0,w,h,SWP_NOMOVE|SWP_NOZORDER);
+        shown=gpu.present(o,{},1,&out);
+        if(shown.srActive||out->pixels!=card.pixels)throw std::runtime_error("FSR 1:1 bypass failed");
+        std::puts("FSR1 EASU + RCAS: distinct readback, crop/letterbox guards and native bypass pass");
         // Non-integral shrink: compare every output pixel with the analytic
         // area of the input checkerboard it covers, not just the mean (which
         // is also ~128 for a badly aliased alternating black/white output).
@@ -190,6 +246,7 @@ int main(int argc,char** argv){
             SetWindowPos(window,nullptr,0,0,chart.width*2,chart.height*2,SWP_NOMOVE|SWP_NOZORDER);
             gpu.upload(chart);o.sr=0;gpu.present(o,{},1,&out);ppm(dir,"chart-d3d11-off",*out);
             o.sr=2;gpu.present(o,{},1,&out);ppm(dir,"chart-d3d11-edgenet",*out);
+            o.sr=3;gpu.present(o,{},1,&out);ppm(dir,"chart-d3d11-fsr1",*out);
         }
         std::puts("D3D11 synthetic input/readback: pass");
     }catch(const std::exception& e){std::fprintf(stderr,"%s\n",e.what());result=1;}

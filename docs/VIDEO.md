@@ -12,6 +12,12 @@ Media Foundation 异步 Source Reader 选择设备和原生模式，要求 `MF_L
 
 **裁边**：自动模式不是随场景变焦。新信号标定时，每 200 ms 至多取样一次；同一轴两侧须有近似对称、由黑到亮的边界，且在至少 9 个一致样本中看见内容变化才采用。单侧黑暗、暗场、静态菜单不据此收紧；有效画面无候选黑边时保留全帧。标定后只要在被裁区探测到亮内容，就按轴放开，不会在后续暗场重新收紧。判断有意偏保守：真实但不对称的边、变化过小的信号可能保留黑边；可手动微调，或用“原画”清除全部裁量并等比完整显示（忽略铺满裁切）。
 
+## FSR 1.0、原生斜边与 DLSS 5 实验项
+
+- **FSR 1.0** 取当前成品帧（或已合成的 FlowFuse 帧），用 GPUOpen 的 FP32 EASU 做边缘自适应放大，再用 RCAS 做一档固定锐化。两遍都是 D3D11 像素着色器；每个采样点限制在有效裁切或显示区内，避免黑边污染。仅在确实放大时运行；1:1 和缩小不调用。它不是 AI 插值，也不能消除源游戏的全部锯齿。
+- **1:1 斜边平滑**是独立、默认关闭的抗锯齿选项。只对识别到的阶梯形斜边估计局部像素覆盖，尽量跳过轴向文字笔画、UI 直角和棋盘。原画或整数缩放时不执行。要区分传输与渲染，请同时记录面板中的原生格式和扫描方式：同为 1080p 时，RGB、4:2:2、4:2:0 和 MJPG 不一定保留同样的彩色文字边缘。
+- 按当前 D3D11 默认适配器选择设置项。NVIDIA 的 **DLSS 5 实验项可选择并保存**；说明与视频信息会区分“已选实验项”和“实际运行”。本版没有调用 NVIDIA 神经渲染，不借用 FSR 或 EdgeNet 的画面充当 DLSS；也没有 DLSS 5 推理延迟可报。见[来源与可行性](VENDORS.md)。
+
 ## EdgeNet 2×：学习式亮度超分
 
 从一帧的每个 3×3 邻域取亮度，相对中心的差分经 32 个固定 ReLU 隐单元，**训练出的**输出权重预测 2×2 个子像素相对双线性基线的残差。四个残差通道写入半浮点纹理。显示时按实际视窗大小重采样并加回原色；色度仍为普通采样。两个档位分别使用 68%、100% 的同一网络预测量，并不是两套不同的模型。源到 4K 不足或超过 2× 时，缩放后的采样比例相应变化，并非多级模型推理。可能出现过锐、噪声增强；模型不能凭空恢复文字。
@@ -32,42 +38,62 @@ Media Foundation 异步 Source Reader 选择设备和原生模式，要求 `MF_L
 | 模型训练/复现 | Python 标准库 `python shaders/train.py --check`。独立随机种子留出集，EdgeNet 亮度 MSE / 双线性 = **0.5878**；FlowFuse 加权 MSE / 已对齐候选的线性混合 = **0.6172** | 均为合成数据。后者只测融合器，并不测光流估计器 |
 | 图卡重建 | `python tests/sr_reference.py`：原创 432×160 高分辨率测试卡，降到 216×80 再放大。亮度 PSNR：24.457 dB（双线性）、26.523 dB（全残差）。见 [关](synthetic/chart-off.png)、[开](synthetic/chart-edgenet.png)、[目标](synthetic/chart-target.png)、[输入](synthetic/chart-native.png) | CPU 参考实现，**不是** Switch 实拍，也不是实际 GPU 截图 |
 | 显示/裁切规则 | `c++ -std=c++17 tests/video_core_test.cpp -o video_core_test && ./video_core_test`，通过。覆盖左黑右亮/右黑左亮、单侧及明显不等宽边拒识、静态假边、对称真边跨帧标定、按轴释放、标定后不随切镜缩紧、裁边限幅和等比缩放 | 不含设备检测准确率或 UI 交互 |
-| 着色器 | `python tests/check_shaders.py`。Linux glslang 编译七个 HLSL 入口；各自生成的 SPIR-V 通过 spirv-val。Windows 同一脚本可用系统 D3DCompiler_47 编译 SM5 | Linux 语法校验不能代替驱动执行 |
+| 着色器 | `python tests/check_shaders.py`。0.1.2 在 Linux 用 glslang 编译全部 10 个 HLSL 入口（含 `aaPS`、`easuPS`、`rcasPS`）；各自生成的 SPIR-V 通过 spirv-val。Windows 同一脚本可用系统 D3DCompiler_47 编译 SM5 | Linux 语法校验不能代替驱动执行 |
 | 实际运动合成回读 | `tests/video_gpu_test.cpp` 调用产品 D3D11，在 Wine 10 / wined3d / Mesa llvmpipe、Xvfb 环境通过。已知水平平移 +8 px，三个相位（¼、½、¾）中央区域 MSE 均为 0；简单淡化分别为 130.80 / 235.10 / 130.60（8-bit 亮度）。移动背景上固定 HUD 连续 3 对输入的内部区域在各相位均保持不动（容差 1/255） | 合成输入，不测游戏中的遮挡、鬼影或性能 |
 | 实际像素网格回读 | 同一测试，Xvfb 桌面 2048×1152。把 1920×1080 彩色单像素交错/斜纹图卡以 1:1 输出到 1920×1080 后缓冲：**全部 2,073,600 像素、8,294,400 个 BGRA 字节完全一致**，包括首末行列。另测 192×108 棋盘图在 201×108 原画窗口完整显示且无半像素偏移；缩到 80×45 时，相对 CPU 覆盖面积积分参考的最大绝对误差 **1/255**。384×216 实际放大时能区分超分开关 | 验证上传后的像素到后缓冲的映射，不能证明采集驱动转换、桌面合成或面板物理扫描也逐像素一致 |
 
-**实际 D3D11 文字图卡对照**：[超分关](synthetic/chart-d3d11-off.png) / [EdgeNet 2× 全残差](synthetic/chart-d3d11-edgenet.png)。向产品渲染器输入同一张 216×80 RGB8 原创图卡，输出均为 432×160；对后缓冲读回的数据作无损 PNG 保存。与 432×160 目标图的亮度 PSNR 分别为 **24.44 dB**、**26.51 dB**。字形边界、细线方向和环状轮廓可逐像素对照；这些是 Wine 软件渲染的合成输入截图，不是 Switch 实拍。
+**0.1.2 D3D11 文字图卡对照**：将同一张 [216×80 RGB8 输入](synthetic/chart-native.png) 送入产品渲染器，在 432×160 后缓冲读回并无损保存。与[同尺寸目标图](synthetic/chart-target.png)比较，按 RGB8 码值的亮度（0.2126 R + 0.7152 G + 0.0722 B）计算整图 PSNR：
+
+| 2× 放大输出（点开可逐像素对照） | 亮度 PSNR |
+|---|---:|
+| [超分关](synthetic/chart-d3d11-off.png) | 24.44 dB |
+| [FSR 1.0 · EASU + RCAS](synthetic/chart-d3d11-fsr1.png) | 25.99 dB |
+| [EdgeNet · 全残差](synthetic/chart-d3d11-edgenet.png) | 26.51 dB |
+
+这是 Wine 软件渲染的一张合成图卡，不是 Switch 实拍；PSNR 不能据此外推真实游戏画质。另有两组 0.1.2 像素断言（[测试代码](../tests/video_gpu_test.cpp)），用于区分算法生效和不该处理的场景：
+
+- **FSR 路径**：192×108 平移纹理放大到 384×216 后，FSR 输出与双线性、EdgeNet 各不相同。带高亮裁外边框的纯色卡在裁后有效区保持原色，留边保持黑色（逐 RGB 通道误差 ≤ 1/255）。回到 192×108 时，即使选择了 FSR，也报告未运行，输出与输入逐字节一致。
+- **原生 1:1 斜边平滑**：对正、反两个方向的黑白 45° 斜阶，检查内区一级阶梯两侧的覆盖值 32/255、223/255（容差 1/255）；原画及整数像素模式均旁路。轴向单像素矩形轮廓与棋盘的后缓冲逐字节不变。这不是对任意字体、斜率或压缩视频的画质保证。
 
 D3D11 集成测试还读回了实际渲染目标的移动纹理样本：[¼](synthetic/d3d11-phase-1.png)、[½](synthetic/d3d11-phase-2.png)、[¾](synthetic/d3d11-phase-3.png)、[超分关](synthetic/d3d11-off.png)、[超分开](synthetic/d3d11-sr.png)。在 x64 Native Tools 命令提示符下可独立运行：
 
 ```bat
-cl /std:c++17 /EHsc /utf-8 /DUNICODE /D_UNICODE tests\video_gpu_test.cpp src\video_gpu.cpp /Fe:video_gpu_test.exe /link d3d11.lib dxgi.lib d3dcompiler.lib user32.lib
+cmake -S . -B build -A x64
+cmake --build build --config Release --target video_gpu_test
 mkdir test-output
 python tests\sr_reference.py --ppm test-output\chart.ppm
-video_gpu_test.exe test-output test-output\chart.ppm
+build\Release\video_gpu_test.exe test-output test-output\chart.ppm
 ```
 
 设备/模式热拔插、真机模式兼容、达到目标帧率、游戏中的鬼影、长时间稳定性、直通与竞品的延迟差异和实机音画同步均仍需实际测量。驱动输出异常或不支持 MF RGB32 转换时会报告错误；当前不是 HDR/高色深链路。
 
 ## 软件渲染分段计时（非真机）
 
-以下记录保留 0.1.0 历史基线和 0.1.1 本次复测；两者都只回答“在这个软件渲染环境下，上传一帧、运行着色器并取回输出有多贵”。**不是 Windows 真机的端到端延迟、不是 GPU-only 时间，也不能预测任何型号显卡的游戏帧率。**
+**0.1.2 测的是上传一帧、执行渲染并同步取回图像的耗时，不是采集卡到屏幕的延迟。** 环境为 Debian 13、Intel Celeron J4125、Wine 10 / wined3d、Mesa llvmpipe 软件光栅、Xvfb；使用 MinGW-w64 x64 CMake Release 构建。无采集卡、音频或物理显示器。
 
-环境：Debian 13，Intel Celeron J4125（4 核），Wine 10 的 D3D11 / wined3d，Mesa llvmpipe（LLVM 19.1.7，软件光栅），Xvfb。测试程序以 MinGW-w64 x64 `-O2 -static` 构建。预先生成 640×360 的 BGRA 平移纹理；所有模式全屏面同样放大到 1280×720，不裁切、不调色。相邻输入平移 2 像素，采用往返平移避免首尾跳变。无摄像头、无音频、无显示器。
+输入为预生成的 640×360 BGRA 纹理，相邻帧往返平移 2 像素，不裁切、不调色。每种模式预热 24 次，再记录 120 次。按最近秩从小到大取第 60 和第 114 个值。[本版 720 条原始数据](synthetic/wine-render-0.1.2-640x360.csv)；[计时代码](../tests/video_bench.cpp)。
 
-| 0.1.0 单次工作 | P50 (ms) | P95 (ms) | 前视等待（未计入 P50/P95） |
-|---|---:|---:|---|
-| 直通缩放 | 24.77 | 26.19 | 无 |
-| 仅 EdgeNet 2×（全残差） | 52.84 | 65.87 | 无 |
-| 仅块匹配光流 + FlowFuse（新帧对的单个 ½ 相位） | 53.88 | 55.44 | 运行时需等后一真实帧；30 / 60 fps 稳态按一个真实帧周期约 33.3 / 16.7 ms |
+| 0.1.2 单次工作 | 后缓冲尺寸 | P50 (ms) | P95 (ms) |
+|---|---|---:|---:|
+| 直通放大（双线性） | 1280×720 | 25.393 | 32.853 |
+| EdgeNet 2×（全残差） | 1280×720 | 53.144 | 71.099 |
+| 块匹配光流 + FlowFuse（新帧对，单个 ½ 相位） | 1280×720 | 55.669 | 59.882 |
+| FSR 1.0（EASU + RCAS） | 1280×720 | 82.006 | 91.171 |
+| 原生直通（1:1） | 640×360 | 8.723 | 11.124 |
+| 原生斜边平滑（1:1） | 640×360 | 13.900 | 15.943 |
 
-同一 Debian 13 / Celeron J4125 / Wine 10 / Xvfb 环境，用 0.1.1 `video_bench.exe` 重测（120 样本、24 预热；原始 CSV：[wine-render-0.1.1-640x360.csv](synthetic/wine-render-0.1.1-640x360.csv)）：直通 **25.081 / 28.715 ms**，EdgeNet **53.569 / 75.132 ms**，FlowFuse **55.889 / 65.812 ms**（均为 P50 / P95）。这些数字不能替代实卡、真实 GPU 或高速相机测量。
+FSR 应与**同尺寸**直通放大比较；斜边平滑应与**原生 1:1**直通比较。QPC 从 `Gpu::upload` 前到 `Gpu::present` 返回后；每个样本都含 staging 纹理分配、后缓冲同步回读（复制、Map、向量拷贝）及 Present。正常播放不逐帧回读。这些数不是 GPU-only 时间，不能预测实卡帧率。补帧组每次上传新帧，含正反向光流和一次合成；已有向量的后续相位成本不同。**等待后一真实帧**不在表中：稳定 30 / 60 fps 时分别约再等 33.3 / 16.7 ms。表中也没有采集转换、设备队列、屏幕扫描及像素响应时间。
 
-每种模式各预热 24 次（包括 shader 首次编译），再连续测 120 次，按最近秩公式报告分位数。QPC 起点在实际 `Gpu::upload` 前；终点在 `Gpu::present` 返回后，每次都申请后缓冲同步回读（包括一次 staging 纹理分配、GPU→CPU 复制、Map、向量拷贝和 Present）。下一样本不会利用尚未完成的前一帧。正常播放**不会**每帧做这次回读。补帧组每次均上传新真实帧，使运动缓存失效，计入正反粗/细搜索和一次相位合成；这不是已有向量的后续相位成本。前视单列，表中不加设备传输、采集格式转换、设备队列、显示扫描和屏幕像素响应。
+**历史基线**（同类软件渲染环境、相同输入、输出 1280×720；表中均为 P50 / P95，单位 ms）。历史版本未测 FSR 或 1:1 斜边平滑。
 
-完整的 [360 条原始数据](synthetic/wine-render-640x360.csv) 及 [计时代码](../tests/video_bench.cpp)。本机复测方式（x64 Native Tools 命令行；机器和显示栈不同会产生不同结果）：
+| 版本 / 原始数据 | 直通放大 | EdgeNet 全残差 | FlowFuse 新帧对 ½ 相位 |
+|---|---:|---:|---:|
+| [0.1.0](synthetic/wine-render-640x360.csv) | 24.77 / 26.19 | 52.84 / 65.87 | 53.88 / 55.44 |
+| [0.1.1](synthetic/wine-render-0.1.1-640x360.csv) | 25.081 / 28.715 | 53.569 / 75.132 | 55.889 / 65.812 |
+
+在已按上文配置的 x64 Native Tools 命令行中可复测；机器和显示栈不同会产生不同结果：
 
 ```bat
-cl /O2 /std:c++17 /EHsc /utf-8 /DUNICODE /D_UNICODE tests\video_bench.cpp src\video_gpu.cpp /Fe:video_bench.exe /link d3d11.lib dxgi.lib d3dcompiler.lib user32.lib
-video_bench.exe > bench.csv
+cmake --build build --config Release --target video_bench
+build\Release\video_bench.exe > bench.csv
 ```

@@ -5,6 +5,7 @@
 #include "video.h"
 #include "video_win.h"
 #include <mfapi.h>
+#include <dxgi1_2.h>
 #include <shobjidl.h>
 #include <shlobj.h>
 #include <algorithm>
@@ -20,6 +21,16 @@ using capui::Action;
 using capui::Options;
 using Devices=std::vector<std::pair<std::wstring,std::wstring>>;
 
+// D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, ...) renders on the
+// default adapter (DXGI EnumAdapters(0)), not necessarily the discrete GPU.
+unsigned rendererVendor(){
+    cap::detail::Ptr<IDXGIFactory1> factory;
+    cap::detail::Ptr<IDXGIAdapter1> adapter;
+    DXGI_ADAPTER_DESC1 desc{};
+    if(FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1),factory.ppv())) ||
+       FAILED(factory->EnumAdapters1(0,adapter.put())) || FAILED(adapter->GetDesc1(&desc)))return 0;
+    return desc.VendorId;
+}
 const wchar_t* scanLabel(cap::Scan scan){
     switch(scan){
         case cap::Scan::Progressive:return L" 逐行";
@@ -118,8 +129,9 @@ class Application {
     }
     void configureVideo(){
         cap::VideoOptions v;
-        v.sr=options.superResolution?options.srQuality:0;v.targetFps=options.frameGeneration?options.targetFps:0;
+        v.sr=capui::sr::backend(options.superResolution,options.srQuality);v.targetFps=options.frameGeneration?options.targetFps:0;
         v.autoCrop=options.autoCrop;v.original=options.original;v.cover=options.cover;v.integerScale=options.integerScale;
+        v.edgeAA=options.edgeAA;
         v.left=options.cropLeft;v.right=options.cropRight;v.top=options.cropTop;v.bottom=options.cropBottom;
         v.brightness=options.brightness;v.contrast=options.contrast;v.gamma=options.gamma;
         video->options(v);
@@ -131,7 +143,7 @@ class Application {
         ui.setModes({});ui.setAspect(0);
     }
     void open(const std::wstring& id,const std::wstring& profile){
-        cut();options=config.load(id,profile.empty()?config.lastProfile(id):profile);ui.setOptions(options);
+        cut();ui.setOptions(config.load(id,profile.empty()?config.lastProfile(id):profile));options=ui.options();
         if(id.empty()){
             capui::Status status;status.message=L"没有找到视频采集设备。接入后将自动重试，或按 F2 检查设备。";
             ui.setStatus(status);return;
@@ -167,7 +179,7 @@ class Application {
             recorder.stop();ui.presentMessage(L"已停止录制：采集或音频端点发生变化");
         }
         if(recapture)cut();
-        if(!o.frameGeneration&&!o.superResolution)extraDelay=0;
+        if(!o.frameGeneration&&!capui::sr::backend(o.superResolution,o.srQuality)&&!o.edgeAA)extraDelay=0;
         options=o;persist();configureVideo();
         if(recapture&&!options.deviceId.empty())video->start(options.deviceId,options.modeIndex);
         if(reroute||recapture)route();else configureAudio();
@@ -237,12 +249,15 @@ class Application {
         s.flowOverloaded=v.live&&v.flowOverloaded;
         s.deviceName=v.deviceName;s.recording=recorder.active();
         s.mode=std::to_wstring(v.width)+L"×"+std::to_wstring(v.height)+scanLabel(v.inputScan);
+        if(!v.inputFormat.empty())s.mode+=L" "+v.inputFormat;
         if(v.viewWidth>0 && v.viewHeight>0){
             s.mode+=L" → "+std::to_wstring(v.viewWidth)+L"×"+std::to_wstring(v.viewHeight);
             if(v.native1to1)s.mode+=L" (1:1)";
         }
-        s.algorithm=s.srActive?L"EdgeNet 2×":L"";
-        if(options.superResolution&&!s.srActive&&v.viewWidth>0&&
+        if(s.srActive)s.algorithm=v.runningSr==3?L"AMD FSR 1.0 · EASU + RCAS":(v.runningSr==2?L"EdgeNet 2× · 质量":L"EdgeNet 2× · 均衡");
+        if(options.superResolution&&options.srQuality==capui::sr::Dlss5Experiment&&!s.srActive)
+            s.algorithm=L"DLSS 5 实验 · 未接入，超分关闭";
+        else if(options.superResolution&&!s.srActive&&v.viewWidth>0&&
            v.viewWidth<=v.cropWidth&&v.viewHeight<=v.cropHeight)s.algorithm=L"未放大，超分旁路";
         if(s.flowActive){if(!s.algorithm.empty())s.algorithm+=L" + ";s.algorithm+=L"块匹配光流 / FlowFuse";}
         else if(options.frameGeneration){
@@ -250,6 +265,7 @@ class Application {
             s.algorithm+=v.flowOverloaded?L"补帧过载，已停用（可重新开启）":L"补帧待帧对";
         }
         if(s.algorithm.empty())s.algorithm=L"无超分 / 无补帧";
+        if(v.edgeAAActive)s.algorithm+=L" · 斜边平滑";
         s.message=v.status.empty()?L"未找到可用信号。插入采集卡，或按 F2 选择设备。":v.status;
         s.audioMessage=audioText.empty()?a.message:audioText;
         if(a.running)s.audioMessage+=L" · 监听补偿 "+std::to_wstring(a.delayMs)+L" ms";
@@ -290,6 +306,7 @@ public:
             try{action(a,o);}catch(...){ui.presentMessage(L"操作失败：系统资源或设备不可用。");}
         });
         if(!ui.create(instance,L"CapPlayer · 采集卡播放器"))return 2;
+        ui.setAdapterVendor(rendererVendor());
         video=std::make_unique<cap::VideoPipeline>(ui.videoHost());
         video->onRaw([this](cap::FramePtr f){recorder.video(std::move(f));});
         scan(true);int exitCode=ui.run();shutdown();return exitCode;

@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include "capture_mode.h"
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -8,8 +9,6 @@
 
 namespace cap {
 struct Device { std::wstring id, name; };
-enum class Scan { Unknown, Progressive, Interlaced, Mixed };
-struct Mode { int index=-1, width=0, height=0; double fps=0; std::wstring format; Scan scan=Scan::Unknown; };
 struct Frame {
     int width=0, height=0; // BGRA, tightly packed, top row first
     int64_t timestamp=0;  // source clock, in 100 ns
@@ -19,16 +18,17 @@ struct Frame {
 };
 using FramePtr = std::shared_ptr<const Frame>;
 struct VideoOptions {
-    int sr=0; // 0 = off, 1 = balanced EdgeNet 2x, 2 = full model residual
+    int sr=0; // 0 = off, 1 = balanced EdgeNet 2x, 2 = full model residual, 3 = AMD FSR1 EASU + RCAS
     int targetFps=0; // 0 = off, otherwise 60..240
-    bool autoCrop=false, original=false, integerScale=false, cover=false;
+    bool autoCrop=false, original=false, integerScale=false, cover=false, edgeAA=false;
     int left=0, top=0, right=0, bottom=0; // signed adjustments to detected crop
     float brightness=0, contrast=1, gamma=1; // [-.5,.5], [.5,2], [.5,2]
 };
 struct VideoStats {
     bool live=false, srActive=false, flowActive=false, flowOverloaded=false;
     int width=0,height=0,cropWidth=0,cropHeight=0,viewWidth=0,viewHeight=0;
-    bool native1to1=false;
+    bool native1to1=false, edgeAAActive=false;
+    int runningSr=0; // the last successfully presented SR algorithm, not the requested option
     Scan inputScan=Scan::Unknown;
     double displayAspect=0;
     // frameAgeMs: selected content age at Present return; excludes source,
@@ -37,7 +37,7 @@ struct VideoStats {
     // Smoothed CPU submit/Present time for enhancement above latest
     // observed direct-mode baseline, excludes pair look-ahead and panel.
     double enhancementMs=0;
-    std::wstring deviceId, deviceName, status;
+    std::wstring deviceId, deviceName, inputFormat, status;
 };
 // Host initializes COM and MFStartup on calling thread before enumeration/construction.
 class VideoPipeline {

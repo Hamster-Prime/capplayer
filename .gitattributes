@@ -1,0 +1,2 @@
+# Preserve upstream shader sources, including their original formatting.
+shaders/amd/*.h -text -whitespace

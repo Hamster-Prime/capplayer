@@ -31,9 +31,14 @@ int main(){
         for(int i=0;i<16;++i)inputs[i]=input(2*i);
         cap::detail::Gpu gpu(window);
         std::puts("mode,sample,ms");std::fflush(stdout);
-        for(int mode=0;mode<3;++mode) {
-            cap::VideoOptions opt;opt.sr=mode==1?2:0;opt.targetFps=mode==2?120:0;
-            auto name=mode==0?"direct":mode==1?"edgenet":"flowfuse";
+        const char* names[]={"direct","edgenet","flowfuse","fsr1","native_direct","native_aa"};
+        for(int mode=0;mode<6;++mode) {
+            // Compare native AA to native 1:1, not to a scaled-up baseline.
+            int width=mode<4?outW:inW,height=mode<4?outH:inH;
+            SetWindowPos(window,nullptr,0,0,width,height,SWP_NOMOVE|SWP_NOZORDER);
+            cap::VideoOptions opt;opt.sr=mode==1?2:mode==3?3:0;opt.targetFps=mode==2?120:0;
+            opt.edgeAA=mode==5;
+            auto name=names[mode];
             gpu.clearHistory();gpu.upload(inputs[0]);
             std::vector<double> samples;samples.reserve(n);
             for(int i=0;i<warm+n;++i){
@@ -43,9 +48,11 @@ int main(){
                 cap::FramePtr copy;LARGE_INTEGER start{},end{};
                 QueryPerformanceCounter(&start);
                 gpu.upload(inputs[k]); // new pair invalidates the motion cache
-                gpu.present(opt,{},mode==2?.5:1.,&copy);
+                auto active=gpu.present(opt,{},mode==2?.5:1.,&copy);
                 QueryPerformanceCounter(&end);
-                if(!copy||copy->width!=outW||copy->height!=outH)throw std::runtime_error("readback missing");
+                if(!copy||copy->width!=width||copy->height!=height)throw std::runtime_error("readback missing");
+                if(active.srActive!=bool(opt.sr)||active.edgeAAActive!=opt.edgeAA)
+                    throw std::runtime_error("benchmark processing path mismatch");
                 if(i>=warm){
                     auto ms=(end.QuadPart-start.QuadPart)*1000./freq.QuadPart;
                     samples.push_back(ms);std::printf("%s,%d,%.6f\n",name,i-warm+1,ms);

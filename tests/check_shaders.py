@@ -11,7 +11,14 @@ shader_dir=Path(__file__).resolve().parents[1]/'shaders'
 source='\n'.join(line for name in ['weights.inl','display.inl','video.inl']
                  for line in (shader_dir/name).read_text().splitlines()
                  if not line.startswith(('R"model(','R"shader(',')model"',')shader"')))
-entries=['vs','plainPS','showPS','coarsePS','finePS','synthPS','resPS']
+def inline(name):
+    return '\n'.join(line for line in (shader_dir/name).read_text().splitlines()
+                    if not line.startswith(('R"shader(',')shader"')))
+
+fsr_source='\n'.join([inline('display.inl'), '#define CAPPLAYER_FSR_NO_PQ 1\n#define A_GPU 1\n#define A_HLSL 1\n#define FSR_EASU_F 1\n#define FSR_RCAS_F 1',
+                      (shader_dir/'amd/ffx_a.h').read_text(), (shader_dir/'amd/ffx_fsr1.h').read_text(), inline('fsr.inl')])
+def shader_for(entry): return fsr_source if entry in ('easuPS','rcasPS') else source
+entries=['easuPS','rcasPS','vs','plainPS','aaPS','showPS','coarsePS','finePS','synthPS','resPS']
 
 
 def windows():
@@ -26,7 +33,7 @@ def windows():
         table=ctypes.cast(blob,ctypes.POINTER(pp)).contents
         return ctypes.WINFUNCTYPE(result,void)(table[index])(blob)
     for entry in entries:
-        src=source.encode()
+        src=shader_for(entry).encode()
         code,err=void(),void()
         profile=b'vs_5_0' if entry=='vs' else b'ps_5_0'
         hr=compile(src,len(src),None,None,None,entry.encode(),profile,
@@ -46,8 +53,8 @@ else:
     with tempfile.TemporaryDirectory() as tmp:
         src=Path(tmp)/'video.hlsl'
         spv=Path(tmp)/'out.spv'
-        src.write_text(source)
         for entry in entries:
+            src.write_text(shader_for(entry))
             subprocess.run(['glslangValidator','-D','-V','-S','vert' if entry=='vs' else 'frag',
                             '-e',entry,'-o',spv,src],check=True)
             subprocess.run(['spirv-val',spv],check=True)

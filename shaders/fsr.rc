@@ -1,0 +1,4 @@
+// AMD FSR 1 EASU/RCAS source is embedded; an unused PQ helper is compile-guarded for D3DCompiler compatibility.
+// Shader compilation never opens a file.
+301 RCDATA "amd/ffx_a.h"
+302 RCDATA "amd/ffx_fsr1.h"

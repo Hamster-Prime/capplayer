@@ -2,7 +2,7 @@ Unicode true
 Target amd64-unicode
 !include "MUI2.nsh"
 !include "x64.nsh"
-!define VERSION "0.1.1"
+!define VERSION "0.1.2"
 !ifndef APP_EXE
 !define APP_EXE "..\build-win\CapPlayer.exe"
 !endif
@@ -16,7 +16,7 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 Icon capplayer.ico
 UninstallIcon capplayer.ico
-VIProductVersion "0.1.1.0"
+VIProductVersion "0.1.2.0"
 VIAddVersionKey "ProductName" "CapPlayer"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "FileDescription" "CapPlayer 采集卡播放器安装程序"
@@ -42,6 +42,7 @@ Section
   File "..\docs\DELIVERY.md"
   File "..\docs\ACCEPTANCE.md"
   File "..\docs\VIDEO.md"
+  File "..\docs\VENDORS.md"
   SetOutPath "$INSTDIR\docs\synthetic"
   File "..\docs\synthetic\*.png"
   File "..\docs\synthetic\*.csv"
@@ -67,6 +68,7 @@ Section "Uninstall"
   Delete "$INSTDIR\Uninstall.exe"
   Delete "$INSTDIR\docs\DELIVERY.md"
   Delete "$INSTDIR\docs\VIDEO.md"
+  Delete "$INSTDIR\docs\VENDORS.md"
   Delete "$INSTDIR\docs\ACCEPTANCE.md"
   ; Delete only shipped files. Do not recurse or delete user recordings.
   !include "remove-assets.nsh"
