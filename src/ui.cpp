@@ -1,4 +1,5 @@
 #include "ui.h"
+#include "capabilities.h"
 #include <windowsx.h>
 #include <commctrl.h>
 #include <algorithm>
@@ -23,17 +24,24 @@ constexpr wchar_t dockClass[]=L"CapPlayer.Dock";
 constexpr ULONGLONG idleMs=2900;
 constexpr int titleHeight=38, cornerDiameter=26;
 // Settings geometry in DIP. Content cards span [cardX, cardX+cardW).
-constexpr int formW=820, formH=584, sideW=200, cardX=224, cardW=572, innerX=240, innerW=540, fieldX=336, footerY=524;
-constexpr int pageCount=4;
-enum Id { Shot=101, Record, Sr, Flow, Mute, VolDown, VolUp, Full, Settings, Original,
-    Dev=201, Mode, Profile, SwitchProfile, Rescan, Osd, Info, Input, Output, Exclusive, Level, Night,
-    Volume, Delay, AudioState, Quality, Target, AutoCrop, Raw, Pixel, Cover, Left, Top, Right, Bottom,
-    Brightness, Contrast, Gamma, Apply, Cancel, Folder, EdgeAA, QualityNote, FgBackend,
-    TabDev=301, TabVideo, TabPicture, TabAudio };
+constexpr int formW=860, formH=640, sideW=200, cardX=224, cardW=612, innerX=240, innerW=580, fieldX=388, footerY=584;
+constexpr int pageCount=7;
+enum Id { Shot=101, Record, Sr, Flow, Mute, VolDown, VolUp, Full, Settings,
+    Dev=201, CapRes, CapRate, CapPixel, CapAudio, CapSpace, CapRange, CapNote, Profile, SwitchProfile, Rescan, Folder,
+    Denoise, DnLuma, DnChroma, Nr, NrRuntimeBox, NrIntensity, NrNote, Aa, AaMethod, AaQuality, AaMlaaThreshold, AaMlaaStrength, AaTemporal,
+    SrOn, SrAlgo, SrTarget, DlssModel, FsrSharp, SmartSr, SrNote, VideoHdr, HdrNote, DualSr, DualQuality, DualTarget,
+    FgBackend, FgMult, VfgQuality, FgNote, FlowBackend, ContentBox, FgAdaptive, Pacing, MotionRefine, HudLock, DlssgLite, VfgAuto, FgStrict,
+    ColorOn, ColExposure, ColContrast, ColHighlights, ColShadows, ColWhites, ColBlacks, ColTemperature, ColTint, ColVibrance,
+    ColSaturation, ColTexture, ColClarity, ColDehaze, FlipVertical,
+    AudioOut, Volume, MuteToggle, Stereo, AudioSyncBox, AudioOffset, Ingress, AudioState,
+    DisplaySyncBox, OutRate, OutFps, LowQueue, Vrr, HdrOut, ForceSdr, Osd, Info,
+    Apply, Cancel,
+    TabDev=401 };
 const Id dockIds[]={Shot,Record,Sr,Flow,Mute,VolDown,VolUp,Full,Settings};
 const wchar_t* dockTitles[]={L"截图",L"录制",L"超分",L"补帧",L"声音",L"−",L"＋",L"全屏",L"设置"};
 const int dockWidths[]={61,64,68,68,70,42,42,63,64};
-const Id toggleIds[]={Osd,Info,AutoCrop,Raw,Pixel,Cover,EdgeAA,Exclusive,Level,Night};
+const Id toggleIds[]={Denoise,Nr,Aa,SrOn,SmartSr,VideoHdr,DualSr,FgAdaptive,Pacing,MotionRefine,HudLock,DlssgLite,VfgAuto,FgStrict,
+    ColorOn,FlipVertical,MuteToggle,Stereo,LowQueue,Vrr,ForceSdr,Osd,Info};
 // Owner-drawn button kinds (low byte of GWLP_USERDATA); 0x100 = sits on a card.
 enum ButtonKind { BtnSecondary=0, BtnPrimary=1, BtnNav=2, BtnToggle=3 };
 constexpr LONG_PTR onCard=0x100;
@@ -46,6 +54,12 @@ HFONT makeFont(int px, bool bold) {
 }
 std::wstring number(double v, int precision=1) {
     wchar_t b[64]{}; std::swprintf(b,std::size(b),L"%.*f",precision,v); return b;
+}
+// Up to `precision` decimals without trailing zeros (59.94, 12.5, 60).
+std::wstring trimmed(double v,int precision=3){
+    auto s=number(v,precision);
+    if(s.find(L'.')!=s.npos){while(!s.empty()&&s.back()==L'0')s.pop_back();if(!s.empty()&&s.back()==L'.')s.pop_back();}
+    return s==L"-0"?L"0":s;
 }
 void fill(HDC dc,RECT rect,COLORREF color) {
     SetDCBrushColor(dc,color); FillRect(dc,&rect,(HBRUSH)GetStockObject(DC_BRUSH));
@@ -128,13 +142,20 @@ void navGlyph(HDC dc,int index,int x,int y,int size,int stroke,COLORREF fg){
     case 0: // capture source: a display on a stand
         RoundRect(dc,xx(2),yy(3),xx(22),yy(17),MulDiv(4,size,24),MulDiv(4,size,24));
         line(12,17,12,21);line(7,21,17,21);break;
-    case 1: // enhancement: frame with an enlarging arrow
+    case 1: // denoise and anti-aliasing: a soft dot field
+        Ellipse(dc,xx(3),yy(3),xx(11),yy(11));Ellipse(dc,xx(13),yy(5),xx(21),yy(13));Ellipse(dc,xx(7),yy(13),xx(15),yy(21));break;
+    case 2: // super resolution: frame with an enlarging arrow
         Rectangle(dc,xx(2),yy(8),xx(15),yy(21));line(9,14,21,3);line(14,3,21,3);line(21,3,21,10);break;
-    case 2: // picture adjustment: crop marks
-        line(6,2,6,18);line(6,18,22,18);line(2,6,18,6);line(18,6,18,22);break;
-    default: // audio: speaker and wave
+    case 3: // frame generation: double chevron
+        line(3,5,10,12);line(10,12,3,19);line(11,5,18,12);line(18,12,11,19);line(21,5,21,19);break;
+    case 4: // colour: half-filled circle
+        Ellipse(dc,xx(3),yy(3),xx(21),yy(21));line(12,3,12,21);break;
+    case 5: // audio: speaker and wave
         line(2,9,6,9);line(6,9,12,4);line(12,4,12,20);line(12,20,6,15);line(6,15,2,15);line(2,15,2,9);
         line(16,8,19,12);line(19,12,16,16);break;
+    default: // display: monitor with refresh arrows
+        RoundRect(dc,xx(2),yy(3),xx(22),yy(17),MulDiv(4,size,24),MulDiv(4,size,24));line(12,17,12,21);line(7,21,17,21);
+        line(8,10,16,10);line(13,7,16,10);break;
     }
     SelectObject(dc,oldPen);SelectObject(dc,oldBrush);DeleteObject(pen);
 }
@@ -147,8 +168,9 @@ struct Window::Impl {
     HBRUSH bgBrush=CreateSolidBrush(sBg),fieldBrush=CreateSolidBrush(sField);
     HWND empty=nullptr, toast=nullptr;
     HWND tooltip=nullptr;
-    Devices inputs,outputs;
-    std::vector<std::pair<int,std::wstring>> modes;
+    Devices audioInputs,audioOutputs;
+    const capplayer::Capabilities* caps=nullptr;
+    const capplayer::FgRuntimeHints* hints=nullptr;
     std::vector<HWND> pages[pageCount];
     struct FormControl{HWND h;int x,y,w,height;bool strong;};
     std::vector<FormControl> formControls;
@@ -254,12 +276,7 @@ struct Window::Impl {
             oval(2,2,22,22);SetDCBrushColor(dc,fg);SelectObject(dc,GetStockObject(DC_BRUSH));
             if(win.status_.recording)rect(8,8,16,16);else oval(7,7,17,17);break;
         case Sr:rect(2,4,20,21);line(7,16,21,2);line(14,2,21,2);line(21,2,21,9);break;
-        case Flow:
-            if(win.status_.flowOverloaded){ // circular "retry" arrow
-                Arc(dc,xx(3),yy(3),xx(21),yy(21),xx(21),yy(9),xx(14),yy(3));
-                line(21,3,21,9);line(21,9,15,9);
-            }else {line(2,5,10,12);line(10,12,2,19);line(10,5,18,12);line(18,12,10,19);line(21,5,21,19);}
-            break;
+        case Flow:line(2,5,10,12);line(10,12,2,19);line(10,5,18,12);line(18,12,10,19);line(21,5,21,19);break;
         case Mute:
             line(2,9,6,9);line(6,9,12,4);line(12,4,12,20);line(12,20,6,15);line(6,15,2,15);line(2,15,2,9);
             if(win.options_.mute){line(16,8,23,16);line(23,8,16,16);}else {line(16,8,19,12);line(19,12,16,16);}
@@ -288,17 +305,17 @@ struct Window::Impl {
         RECT rule{px(14),px(37),c.right-px(14),px(37)+std::max(1,px(1))};fill(dc,rule,RGB(40,49,58));
         // Each metric gets its own row: a long algorithm name must not push
         // the latency value off a narrow player.
-        auto detail=s.algorithm.empty()?std::wstring(L"无超分 / 无补帧"):s.algorithm;
-        if(s.flowActive && s.targetFps>0)detail+=L" · "+std::to_wstring(s.targetFps)+L" Hz";
+        auto detail=s.algorithm.empty()?std::wstring(L"未启用画质增强"):s.algorithm;
+        if(!s.warning.empty())detail=s.warning;
         const std::pair<const wchar_t*,std::wstring> rows[]={
             {L"画面",s.mode},
-            {L"帧率",L"采集 "+number(s.sourceFps)+L"  ·  呈现 "+number(s.presentFps)+L"  ·  新补帧 "+number(s.generatedFps)+L" fps"},
+            {L"帧率",L"采集 "+number(s.sourceFps)+L"  ·  呈现 "+number(s.presentFps)+L" fps"+(s.fgMultiplier>1?L"  ·  补帧 "+std::to_wstring(s.fgMultiplier)+L"X":std::wstring())},
             {L"增强",detail},
-            {L"延迟",L"约 "+number(s.videoDelayMs)+L" ms  ·  视频链路参考，非端到端"}};
+            {L"延迟",L"采集帧龄约 "+number(s.videoDelayMs)+L" ms  ·  非端到端"}};
         int y=px(43);
         for(size_t k=0;k<std::size(rows);++k){
             draw(dc,smallFont,RGB(128,141,156),{px(16),y,px(58),y+px(22)},rows[k].first);
-            const bool warn=k==2&&s.flowOverloaded;
+            const bool warn=k==2&&!s.warning.empty();
             draw(dc,k==0?strongFont:textFont,warn?RGB(255,196,128):k==0?RGB(244,247,249):RGB(196,206,217),
                  {px(58),y,c.right-px(14),y+px(22)},rows[k].second);
             y+=px(22);
@@ -357,7 +374,7 @@ struct Window::Impl {
             InflateRect(&inside,-px(1),-px(1));pill(dc,inside,surface);
             for(size_t i=0;i<hit.size();++i){
                 RECT r=hit[i];bool active=(dockIds[i]==Record&&s.recording)||(dockIds[i]==Sr&&s.srActive)||(dockIds[i]==Flow&&s.flowActive)||(dockIds[i]==Mute&&o.mute);
-                const bool warn=dockIds[i]==Flow&&s.flowOverloaded;
+                const bool warn=false;
                 // Separate capture, enhancement, audio and window actions
                 // into quiet groups; use color *and* label/state for selection.
                 if(i==2||i==4||i==7){
@@ -372,7 +389,6 @@ struct Window::Impl {
                 if(pressed)OffsetRect(&r,0,px(1));
                 std::wstring label=dockTitles[i];
                 if(dockIds[i]==Record&&s.recording)label=L"停止";
-                if(warn)label=L"重试";
                 if(dockIds[i]==Mute)label=o.mute?L"已静音":(L"音量 "+std::to_wstring((int)std::lround(o.volume*100)));
                 if(dockIds[i]==Full&&win.fullscreen_)label=L"还原";
                 if(dockIds[i]==Mute && r.right-r.left<px(65))label=o.mute?L"静音":std::to_wstring((int)std::lround(o.volume*100))+L"%";
@@ -463,7 +479,7 @@ struct Window::Impl {
             wchar_t cls[16]{};GetClassNameW(c.h,cls,16);
             if(wcscmp(cls,L"ComboBox")!=0)continue;
             SendMessageW(c.h,CB_SETITEMHEIGHT,(WPARAM)-1,fp(30)-6);
-            SendMessageW(c.h,CB_SETITEMHEIGHT,0,fp(26));
+            SendMessageW(c.h,CB_SETITEMHEIGHT,0,fp(40)); // two-line rows (choice + reason)
         }
     }
     void fitSettings(int physicalDpi,RECT anchor,bool center){
@@ -519,12 +535,13 @@ struct Window::Impl {
         if(e)formControl(e,x+10,y+5,w-20,20,false);
         return e;
     }
-    HWND combo(int id,int x,int y,int w,int dropHeight=300){
-        HWND c=CreateWindowExW(0,L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,
+    HWND combo(int id,int x,int y,int w,int dropHeight=320){
+        // Owner-drawn list so unavailable backends can be greyed with their reason.
+        HWND c=CreateWindowExW(0,L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST|CBS_OWNERDRAWFIXED|CBS_HASSTRINGS|WS_VSCROLL,
             fp(x),fp(y),fp(w),fp(dropHeight),win.settings_,(HMENU)(INT_PTR)id,win.instance_,nullptr);
         if(!c)return c;
         // Paint the closed field ourselves so it matches the edits on every
-        // Windows release; the drop-down list is coloured via WM_CTLCOLORLISTBOX.
+        // Windows release; the drop-down list is drawn in WM_DRAWITEM.
         auto previous=(WNDPROC)SetWindowLongPtrW(c,GWLP_WNDPROC,(LONG_PTR)comboProc);
         if(!comboBase)comboBase=previous;
         formControl(c,x,y,w,dropHeight,false);
@@ -543,14 +560,15 @@ struct Window::Impl {
                 auto oldBmp=SelectObject(dc,bmp);
                 fill(dc,c,sCard);
                 const bool hot=GetFocus()==h||SendMessageW(h,CB_GETDROPPEDSTATE,0,0);
-                panel(dc,c,i.fp(8),sField,hot?mint:sFieldLine);
+                const bool enabled=IsWindowEnabled(h)!=FALSE;
+                panel(dc,c,i.fp(8),enabled?sField:RGB(31,36,43),hot?mint:sFieldLine);
                 std::wstring value;int n=(int)SendMessageW(h,CB_GETCURSEL,0,0);
                 if(n>=0){
                     int len=(int)SendMessageW(h,CB_GETLBTEXTLEN,n,0);
                     if(len>0){value.resize(size_t(len)+1);SendMessageW(h,CB_GETLBTEXT,n,(LPARAM)value.data());value.resize(wcslen(value.c_str()));}
                 }
                 RECT t=c;t.left+=i.fp(10);t.right-=i.fp(30);
-                draw(dc,i.formFont,IsWindowEnabled(h)?sText:sMuted,t,value);
+                draw(dc,i.formFont,enabled?sText:sMuted,t,value);
                 const int cx=c.right-i.fp(16),cy=(c.top+c.bottom)/2,a=i.fp(4);
                 HPEN pen=CreatePen(PS_SOLID,std::max(1,i.fp(2)-1),sMuted);auto oldPen=SelectObject(dc,pen);
                 MoveToEx(dc,cx-a,cy-a/2,nullptr);LineTo(dc,cx,cy+a/2);LineTo(dc,cx+a+1,cy-a/2-1);
@@ -566,12 +584,41 @@ struct Window::Impl {
         }
         return CallWindowProcW(comboBase,h,msg,wp,lp);
     }
+    // Drop-down rows: unavailable entries are muted and carry their reason.
+    bool drawComboItem(const DRAWITEMSTRUCT& d){
+        if(d.CtlType!=ODT_COMBOBOX)return false;
+        RECT r=d.rcItem;HDC dc=d.hDC;
+        if(d.itemState&ODS_COMBOBOXEDIT){fill(dc,r,sField);return true;} // closed field: comboProc paints it
+        const bool selected=(d.itemState&ODS_SELECTED)!=0;
+        fill(dc,r,selected?RGB(40,66,60):sField);
+        if(d.itemID==UINT(-1))return true;
+        const auto* choice=choiceAt(int(d.CtlID),int(d.itemData));
+        std::wstring label=choice?choice->label:L"";
+        if(!choice){int len=(int)SendMessageW(d.hwndItem,CB_GETLBTEXTLEN,d.itemID,0);
+            if(len>0){label.resize(size_t(len)+1);SendMessageW(d.hwndItem,CB_GETLBTEXT,d.itemID,(LPARAM)label.data());label.resize(wcslen(label.c_str()));}}
+        const bool disabled=choice&&choice->disabled;
+        RECT t=r;t.left+=fp(10);t.right-=fp(8);
+        COLORREF color=disabled?RGB(104,114,126):choice&&choice->danger?RGB(255,130,120):choice&&choice->gold?RGB(240,204,120):sText;
+        if(choice&&!choice->note.empty()){
+            RECT top=t;top.bottom=(r.top+r.bottom)/2+fp(1);RECT bottom=t;bottom.top=top.bottom-fp(2);
+            draw(dc,formFont,color,top,label,DT_LEFT|DT_SINGLELINE|DT_BOTTOM);
+            draw(dc,formSmall,disabled?RGB(96,106,118):sMuted,bottom,choice->note,DT_LEFT|DT_SINGLELINE|DT_TOP);
+        }else draw(dc,formFont,color,t,label);
+        return true;
+    }
+    bool measureComboItem(MEASUREITEMSTRUCT& m){
+        if(m.CtlType!=ODT_COMBOBOX)return false;
+        // Rows with a reason use two lines; height is uniform (CBS_OWNERDRAWFIXED).
+        m.itemHeight=UINT(m.itemID==UINT(-1)?fp(30)-6:fp(40));
+        return true;
+    }
     bool drawButton(const DRAWITEMSTRUCT& d){
         if(d.CtlType!=ODT_BUTTON)return false;
         const int id=int(d.CtlID);
         const auto tag=GetWindowLongPtrW(d.hwndItem,GWLP_USERDATA);
         const int kind=int(tag&0xff);
         const bool pressed=(d.itemState&ODS_SELECTED)!=0,focus=(d.itemState&ODS_FOCUS)&&!(d.itemState&ODS_NOFOCUSRECT);
+        const bool disabled=(d.itemState&ODS_DISABLED)!=0;
         HDC dc=d.hDC;RECT r=d.rcItem;
         fill(dc,r,kind==BtnNav?sSide:(tag&onCard)?sCard:sBg);
         const auto label=getText(d.hwndItem);
@@ -586,12 +633,12 @@ struct Window::Impl {
         }else if(kind==BtnToggle){
             const bool on=toggles[id];
             RECT track{r.left+fp(1),(r.top+r.bottom)/2-fp(9),r.left+fp(37),(r.top+r.bottom)/2+fp(9)};
-            if(on)pill(dc,track,pressed?RGB(76,196,158):mint);
+            if(on)pill(dc,track,disabled?RGB(62,110,96):pressed?RGB(76,196,158):mint);
             else panel(dc,track,track.bottom-track.top,pressed?RGB(48,56,66):sField,sFieldLine);
             const int k=fp(12),ky=(track.top+track.bottom-k)/2,kx=on?track.right-fp(3)-k:track.left+fp(3);
             pill(dc,{kx,ky,kx+k,ky+k},on?sAccentInk:RGB(176,186,198));
             if(focus){RECT ring=track;InflateRect(&ring,fp(3),fp(3));panel(dc,ring,ring.bottom-ring.top,CLR_INVALID,RGB(150,232,204));}
-            RECT t=r;t.left=track.right+fp(12);draw(dc,formFont,sText,t,label);
+            RECT t=r;t.left=track.right+fp(12);draw(dc,formFont,disabled?sMuted:sText,t,label);
         }else{
             const bool primary=kind==BtnPrimary;
             const COLORREF body=primary?(pressed?RGB(76,196,158):mint):(pressed?RGB(38,45,54):RGB(46,54,65));
@@ -609,6 +656,58 @@ struct Window::Impl {
         }
         InvalidateRect(win.settings_,nullptr,FALSE);
     }
+
+    // ---- choice lists (combo boxes) ----
+    struct Choice { int value=0; std::wstring key, label, note; bool disabled=false, danger=false, gold=false; };
+    std::map<int,std::vector<Choice>> choices;
+    std::map<int,int> lastValid; // id -> last selected enabled index
+    const Choice* choiceAt(int id,int index)const{
+        auto it=choices.find(id);
+        return it==choices.end()||index<0||size_t(index)>=it->second.size()?nullptr:&it->second[size_t(index)];
+    }
+    void setChoices(int id,std::vector<Choice> list,int value,const std::wstring& key=L""){
+        HWND h=ctrl(id);if(!h)return;
+        const bool wasSync=sync;sync=true;
+        SendMessageW(h,CB_RESETCONTENT,0,0);
+        int pick=-1;
+        for(size_t k=0;k<list.size();++k){
+            auto index=SendMessageW(h,CB_ADDSTRING,0,(LPARAM)list[k].label.c_str());
+            if(index<0)continue;
+            SendMessageW(h,CB_SETITEMDATA,index,LPARAM(k));
+            const bool match=key.empty()?list[k].value==value:list[k].key==key;
+            if(match&&pick<0)pick=int(index);
+        }
+        choices[id]=std::move(list);
+        if(pick<0&&!choices[id].empty())pick=0;
+        if(pick>=0)choose(h,pick);
+        lastValid[id]=pick;
+        sync=wasSync;
+    }
+    const Choice* chosen(int id)const{
+        HWND h=ctrl(id);if(!h)return nullptr;
+        int n=selected(h);if(n<0)return nullptr;
+        return choiceAt(id,int(SendMessageW(h,CB_GETITEMDATA,n,0)));
+    }
+    int chosenValue(int id,int fallback=0)const{auto c=chosen(id);return c?c->value:fallback;}
+    std::wstring chosenKey(int id)const{auto c=chosen(id);return c?c->key:L"";}
+    // A greyed row cannot be chosen: restore the previous row and say why.
+    bool acceptSelection(int id){
+        auto c=chosen(id);
+        if(c&&c->disabled){
+            HWND h=ctrl(id);const bool wasSync=sync;sync=true;choose(h,lastValid[id]);sync=wasSync;
+            win.presentMessage(c->note.empty()?L"此选项在当前电脑上不可用":c->note);
+            return false;
+        }
+        lastValid[id]=selected(ctrl(id));
+        return true;
+    }
+    const capplayer::Capability* cap(const std::string& id)const{return caps?&caps->get(id):nullptr;}
+    Choice capChoice(int value,const std::wstring& label,const std::string& capId){
+        Choice c{value,L"",label};
+        if(auto k=cap(capId);k&&!k->available){c.disabled=true;c.note=k->reason;}
+        return c;
+    }
+
     void createSettings(){
         RECT owner{};GetWindowRect(win.root_,&owner);
         HWND tab=CreateWindowExW(WS_EX_DLGMODALFRAME|WS_EX_CONTROLPARENT,panelClass,L"CapPlayer · 设置",
@@ -617,77 +716,129 @@ struct Window::Impl {
         win.settings_=tab;darkCaption(tab);
         formTexts.clear();formBoxes.clear();formControls.clear();for(auto& p:pages)p.clear();
         fitSettings(windowDpi(tab),owner,true);
+        const int fw=innerX+innerW-fieldX;      // full-width field
+        const int half=(fw-14)/2, x2=fieldX+half+14;
         // Shared chrome: sidebar navigation and footer actions.
         page=-1;
         text(24,20,sideW-36,32,L"设置",TxTitle);
         text(24,54,sideW-36,20,L"CapPlayer 采集卡播放器",TxSmall);
-        const wchar_t* sections[pageCount]={L"设备与配置",L"画面增强",L"画面调整",L"声音与同步"};
-        for(int i=0;i<pageCount;++i)button(sections[i],TabDev+i,12,96+i*46,sideW-24,40,BtnNav);
-        text(24,formH-40,sideW-36,20,L"本地处理 · 不联网",TxSmall);
+        const wchar_t* sections[pageCount]={L"设备与采集",L"降噪与抗锯齿",L"超分辨率",L"补帧",L"色彩",L"声音",L"显示与界面"};
+        for(int i=0;i<pageCount;++i)button(sections[i],TabDev+i,12,92+i*46,sideW-24,40,BtnNav);
+        text(24,formH-40,sideW-36,20,L"画质与补帧引擎：Veyra",TxSmall);
         text(cardX,footerY+14,300,32,L"Esc 取消  ·  Enter 应用",TxSmall);
         button(L"取消",Cancel,cardX+cardW-196,footerY+14,88,32,BtnSecondary);
         button(L"应用并关闭",Apply,cardX+cardW-100,footerY+14,100,32,BtnPrimary);
 
         page=0;
-        pageHeader(L"设备与配置",L"选择采集卡、输入模式和 HDMI 源档案。");
-        card(88,210,L"信号源");
-        label(L"视频设备",innerX,132,90);combo(Dev,fieldX,132,innerX+innerW-fieldX);
-        label(L"采集模式",innerX,170,90);combo(Mode,fieldX,170,innerX+innerW-fieldX);
-        label(L"配置档名",innerX,208,90);edit(Profile,L"默认",fieldX,208,196);
+        pageHeader(L"设备与采集",L"选择采集卡和输入格式；格式、音频或色彩改动会重新连接。");
+        card(88,248,L"信号源");
+        label(L"视频设备",innerX,132,120);combo(Dev,fieldX,132,fw);
+        label(L"分辨率 / 帧率",innerX,170,120);combo(CapRes,fieldX,170,half);combo(CapRate,x2,170,half);
+        label(L"像素格式",innerX,208,120);combo(CapPixel,fieldX,208,fw);
+        label(L"采集音频",innerX,246,120);combo(CapAudio,fieldX,246,fw);
+        label(L"传输 / 范围",innerX,284,120);combo(CapSpace,fieldX,284,half);combo(CapRange,x2,284,half);
+        text(innerX,316,innerW,18,L"",TxSmall,CapNote);
+        card(348,104,L"配置档");
+        label(L"配置档名",innerX,392,120);edit(Profile,L"默认",fieldX,392,170);
         SendMessageW(ctrl(Profile),EM_SETLIMITTEXT,64,0);
-        button(L"切换 / 新建档",SwitchProfile,fieldX+206,207,124,32,BtnSecondary|onCard);
-        button(L"刷新设备",Rescan,innerX+innerW-104,207,104,32,BtnSecondary|onCard);
-        text(innerX,248,innerW,40,L"采集设备会自动匹配并恢复上次的配置。若只更换同一张采集卡背后的 HDMI 源，驱动可能无法区分；请手动切换档名（如 Switch、电视盒子）。",TxNote);
-        card(310,110,L"视频信息");
-        toggle(Osd,L"悬停控件时显示视频信息",innerX,350,innerW);
-        toggle(Info,L"常显视频信息（不展开工具栏）",innerX,380,innerW);
-        card(432,68,nullptr);
-        text(innerX,444,380,24,L"截图与录制",TxHeader);
-        text(innerX,468,400,20,L"保存在所选本地目录；首次保存时询问，之后按时间戳命名。",TxSmall);
-        button(L"保存目录…",Folder,innerX+innerW-104,450,104,32,BtnSecondary|onCard);
+        button(L"切换 / 新建档",SwitchProfile,fieldX+180,391,124,32,BtnSecondary|onCard);
+        button(L"刷新设备",Rescan,innerX+innerW-104,391,104,32,BtnSecondary|onCard);
+        text(innerX,428,innerW,20,L"同一张采集卡背后更换 HDMI 源时驱动无法区分，请手动切换档名（如 Switch、电视盒子）。",TxSmall);
+        card(464,72,nullptr);
+        text(innerX,476,380,24,L"截图与录制",TxHeader);
+        text(innerX,500,420,20,L"保存在所选本地目录；首次保存时询问，之后按时间戳命名。",TxSmall);
+        button(L"保存目录…",Folder,innerX+innerW-104,482,104,32,BtnSecondary|onCard);
 
         page=1;
-        pageHeader(L"画面增强",L"超分辨率与补帧都在本机实时运行，新档案默认关闭。");
-        card(88,124,L"超分辨率");
-        label(L"算法",innerX,132,90);combo(Quality,fieldX,132,innerX+innerW-fieldX);
-        text(innerX,170,innerW,36,L"",TxNote,QualityNote);
-        card(224,186,L"补帧");
-        label(L"补帧算法",innerX,268,90);HWND fg=combo(FgBackend,fieldX,268,innerX+innerW-fieldX,180);
-        item(fg,L"FlowFuse · 块匹配光流");item(fg,L"RIFE 4.26 · 本地 DirectML");
-        label(L"目标刷新率",innerX,306,90);HWND t=combo(Target,fieldX,306,200);
-        for(auto v:{L"关闭",L"60 Hz",L"120 Hz",L"144 Hz",L"240 Hz"})item(t,v);
-        text(fieldX+214,306,innerX+innerW-fieldX-214,30,L"实际不超过显示器刷新率",TxSmall);
-        text(innerX,346,innerW,58,L"前视约 1 帧（30 fps 时约 33 ms）＋计算时间。RIFE 离线完整版已含模型；推理跟不上或组件缺失时自动改用 FlowFuse 并提示。过载暂停后点底栏「重试」即可再次开启。",TxNote);
+        pageHeader(L"降噪与抗锯齿",L"降噪去除压缩与传输噪点；抗锯齿柔化画面里的阶梯边缘。");
+        card(88,128,L"视频降噪");
+        toggle(Denoise,L"启用视频降噪（双边均值，开销很小）",innerX,126,innerW);
+        label(L"亮度 / 色度（%）",innerX,162,140);edit(DnLuma,L"20",fieldX,162,half);edit(DnChroma,L"60",x2,162,half);
+        text(innerX,196,innerW,18,L"来自 Magpie / Anime4K 的双边均值降噪；色度强度可以比亮度更高。",TxSmall);
+        card(228,150,L"AI 降噪（NR）");
+        toggle(Nr,L"启用 AI 降噪",innerX,266,innerW);
+        label(L"运行库",innerX,302,140);combo(NrRuntimeBox,fieldX,302,fw);
+        label(L"强度（%）",innerX,340,140);edit(NrIntensity,L"100",fieldX,340,half);
+        text(x2,340,half,30,L"",TxSmall,NrNote);
+        card(390,182,L"抗锯齿");
+        toggle(Aa,L"启用抗锯齿",innerX,428,innerW);
+        label(L"方法 / 质量",innerX,464,140);combo(AaMethod,fieldX,464,half);combo(AaQuality,x2,464,half);
+        label(L"MLAA 阈值 / 强度",innerX,502,140);edit(AaMlaaThreshold,L"0.08",fieldX,502,half);edit(AaMlaaStrength,L"1.00",x2,502,half);
+        label(L"SMAA 时域",innerX,540,140);combo(AaTemporal,fieldX,540,fw);
 
         page=2;
-        pageHeader(L"画面调整",L"显示方式、裁切微调与色彩。按 O 可随时对比原画。");
-        card(88,146,L"显示方式");
-        toggle(AutoCrop,L"自动去黑边",innerX,132,264);toggle(Raw,L"原始画面（不裁切）",innerX+276,132,innerW-276);
-        toggle(Pixel,L"整数倍缩放",innerX,162,264);toggle(Cover,L"等比铺满（可裁边）",innerX+276,162,innerW-276);
-        toggle(EdgeAA,L"平滑斜边（仅 1:1；原画 / 整数缩放除外）",innerX,192,innerW);
-        card(246,112,L"裁切微调（像素）");
-        text(innerX,282,innerW,22,L"正值向内收，负值退回检测边界之外。",TxSmall);
-        const wchar_t* edges[]={L"左",L"上",L"右",L"下"};
-        for(int i=0;i<4;++i){label(edges[i],innerX+i*136,312,26);edit(Left+i,L"0",innerX+28+i*136,312,100);}
-        card(370,90,L"色彩");
-        const wchar_t* tones[]={L"亮度",L"对比度",L"伽马"};const int toneIds[]={Brightness,Contrast,Gamma};
-        const wchar_t* toneDefaults[]={L"0.00",L"1.00",L"1.00"};
-        for(int i=0;i<3;++i){label(tones[i],innerX+i*184,414,56);edit(toneIds[i],toneDefaults[i],innerX+58+i*184,414,104);}
+        pageHeader(L"超分辨率",L"把采集画面放大到目标分辨率。RTX 视频超分专为压缩视频训练。");
+        card(88,236,L"超分辨率");
+        toggle(SrOn,L"启用超分辨率",innerX,126,innerW);
+        label(L"算法",innerX,162,140);combo(SrAlgo,fieldX,162,fw,420);
+        label(L"目标分辨率",innerX,200,140);combo(SrTarget,fieldX,200,fw);
+        label(L"DLSS 模型 / FSR 锐化",innerX,238,140);combo(DlssModel,fieldX,238,half);edit(FsrSharp,L"0",x2,238,half);
+        toggle(SmartSr,L"智能超分（识别主机自行放大的画面，仅 RTX 视频超分标准）",innerX,276,innerW);
+        text(innerX,304,innerW,18,L"",TxSmall,SrNote);
+        card(336,92,L"RTX 视频 HDR");
+        toggle(VideoHdr,L"把 SDR 画面实时转为 HDR（需要 NVIDIA RTX 与 HDR 显示器）",innerX,374,innerW);
+        text(innerX,402,innerW,18,L"",TxSmall,HdrNote);
+        card(440,120,L"双重超分");
+        toggle(DualSr,L"启用第二次超分",innerX,478,innerW);
+        label(L"算法 / 目标",innerX,516,140);combo(DualQuality,fieldX,516,half,420);combo(DualTarget,x2,516,half);
 
         page=3;
-        pageHeader(L"声音与同步",L"监听设备、音频处理与声画同步。");
-        card(88,128,L"设备");
-        label(L"采集音频",innerX,132,90);combo(Input,fieldX,132,innerX+innerW-fieldX);
-        label(L"播放设备",innerX,170,90);combo(Output,fieldX,170,innerX+innerW-fieldX);
-        card(228,86,L"处理");
-        toggle(Exclusive,L"WASAPI 独占播放",innerX,270,186);
-        toggle(Level,L"响度均衡",innerX+196,270,150);
-        toggle(Night,L"夜间动态压缩",innerX+356,270,innerW-356);
-        card(326,132,L"音量与同步");
-        label(L"音量（%）",innerX,368,84);edit(Volume,L"45",innerX+86,368,84);
-        label(L"手动同步微调（ms）",innerX+196,368,150);edit(Delay,L"0",innerX+350,368,90);
-        text(innerX,408,innerW,40,L"自动补偿基于视频链路的延迟估计，不是端到端测量。正值增加音频延时，负值减少已有补偿，最低为 0 ms。",TxNote);
-        text(cardX+4,468,cardW-8,44,L"",TxStatus,AudioState);
+        pageHeader(L"补帧",L"在两帧真实画面之间生成中间帧。会增加约一帧的等待与 GPU 负载。");
+        card(88,184,L"补帧方式");
+        label(L"补帧方式",innerX,126,140);combo(FgBackend,fieldX,126,fw,440);
+        label(L"倍率 / VFG 质量",innerX,164,140);combo(FgMult,fieldX,164,half);combo(VfgQuality,x2,164,half);
+        text(innerX,202,innerW,58,L"",TxNote,FgNote);
+        card(284,176,L"运动与节奏");
+        label(L"光流",innerX,322,140);combo(FlowBackend,fieldX,322,fw);
+        label(L"内容帧率",innerX,360,140);combo(ContentBox,fieldX,360,fw);
+        toggle(FgAdaptive,L"自适应倍率",innerX,398,286);toggle(Pacing,L"帧节奏修复",innerX+296,398,innerW-296);
+        toggle(MotionRefine,L"边缘神盾（精修光流运动）",innerX,426,286);toggle(HudLock,L"HUD 自动锁定",innerX+296,426,innerW-296);
+        card(472,96,L"厂商选项");
+        toggle(DlssgLite,L"DLSS 性能模式",innerX,508,286);toggle(VfgAuto,L"VFG 自动调控",innerX+296,508,innerW-296);
+        toggle(FgStrict,L"严格准入（节奏更稳，生成帧更少）",innerX,536,innerW);
+
+        page=4;
+        pageHeader(L"色彩",L"Lightroom 式调色，实时生效，不重建处理链。滑块范围 −100～100，曝光 −5～5。");
+        card(88,250,L"色彩调整");
+        toggle(ColorOn,L"启用色彩调整",innerX,126,innerW);
+        const wchar_t* colorLabels[]={L"曝光",L"对比度",L"高光",L"阴影",L"白色",L"黑色",L"色温",L"色调",L"鲜艳度",L"饱和度",L"纹理",L"清晰度",L"去朦胧"};
+        for(int i=0;i<13;++i){
+            const int col=i%4,row=i/4,x=innerX+col*146,y=166+row*40;
+            label(colorLabels[i],x,y,54);edit(ColExposure+i,L"0",x+56,y,82);
+        }
+        card(350,80,L"采集画面方向");
+        toggle(FlipVertical,L"垂直翻转（少数采集卡上下颠倒时使用）",innerX,388,innerW);
+
+        page=5;
+        pageHeader(L"声音",L"采集卡声音的监听、同步与格式。");
+        card(88,152,L"输出");
+        label(L"播放设备",innerX,126,140);combo(AudioOut,fieldX,126,fw);
+        label(L"音量（%）",innerX,164,140);edit(Volume,L"45",fieldX,164,half);
+        toggle(MuteToggle,L"静音",x2,165,half);
+        toggle(Stereo,L"强制混音为立体声（5.1 / 7.1 设备接耳机时）",innerX,202,innerW);
+        card(252,118,L"声画同步");
+        label(L"同步方式",innerX,290,140);combo(AudioSyncBox,fieldX,290,fw);
+        label(L"手动偏移（ms）",innerX,328,140);edit(AudioOffset,L"0",fieldX,328,half);
+        text(x2,328,half,30,L"范围 −250～250",TxSmall);
+        card(382,104,L"采集音频格式");
+        label(L"格式",innerX,420,140);combo(Ingress,fieldX,420,fw);
+        text(innerX,456,innerW,18,L"重新连接后生效。Dolby / DTS 直通能否协商取决于采集卡与主机。",TxSmall);
+        text(cardX+4,500,cardW-8,44,L"",TxStatus,AudioState);
+
+        page=6;
+        pageHeader(L"显示与界面",L"呈现节奏、HDR 输出与悬浮信息。");
+        card(88,190,L"显示同步");
+        label(L"显示同步",innerX,126,140);combo(DisplaySyncBox,fieldX,126,fw);
+        label(L"输出帧率上限",innerX,164,140);combo(OutRate,fieldX,164,half);edit(OutFps,L"60",x2,164,half);
+        toggle(LowQueue,L"低延迟队列（NVIDIA 上同时开启驱动低延迟）",innerX,202,innerW);
+        toggle(Vrr,L"可变刷新率（G-SYNC / FreeSync）",innerX,232,innerW);
+        card(290,110,L"HDR");
+        label(L"HDR 输出",innerX,328,140);combo(HdrOut,fieldX,328,fw);
+        toggle(ForceSdr,L"强制 SDR 预览（保留信号的 HDR 信息）",innerX,364,innerW);
+        card(412,104,L"界面");
+        toggle(Osd,L"悬停控件时显示视频信息",innerX,450,innerW);
+        toggle(Info,L"常显视频信息（不展开工具栏）",innerX,480,innerW);
+
         sizeCombos();
         page=0;syncForm();switchPage(0);
     }
@@ -696,97 +847,312 @@ struct Window::Impl {
     }
     bool toggled(int id){return toggles[id];}
     static bool isToggle(int id){return std::find(std::begin(toggleIds),std::end(toggleIds),id)!=std::end(toggleIds);}
-    void syncModes(){
-        HWND h=ctrl(Mode);if(!h)return;
-        SendMessageW(h,CB_RESETCONTENT,0,0);item(h,L"自动（优先适合游玩的模式）");
-        int n=0;for(size_t i=0;i<modes.size();++i){item(h,modes[i].second.c_str());if(modes[i].first==win.options_.modeIndex)n=(int)i+1;} choose(h,n);
+
+    // ---- capture format selection ----
+    std::vector<veyra::source::CaptureFormat> formats;
+    std::wstring formatNote;
+    const veyra::source::CaptureFormat* currentFormat(const std::wstring& key)const{
+        return key.empty()?nullptr:veyra::source::selectCaptureFormat(formats,-1,key);
     }
-    void updateQualityNote(){
-        HWND q=ctrl(Quality);
-        const int id=(int)SendMessageW(q,CB_GETITEMDATA,selected(q),0);
-        setFormText(QualityNote,
-              id==sr::Nis ? L"NVIDIA Image Scaling 1.0.3：方向滤波放大及锐化，非 AI；原生尺寸旁路。"
-            : id==sr::Fsr1 ? L"AMD FSR 1.0：空间超分（EASU + RCAS），仅放大时运行；不生成中间帧。"
-            : id==sr::Off ? L"超分已关闭；原生分辨率可在视频信息中核对。"
-            : L"EdgeNet 2×：本地轻量神经网络，仅在放大时运行。");
-    }
-    void syncQuality(){
-        HWND q=ctrl(Quality);SendMessageW(q,CB_RESETCONTENT,0,0);
-        const wchar_t* names[]={L"关闭",L"EdgeNet 2× · 均衡",L"EdgeNet 2× · 质量",L"AMD FSR 1.0 · EASU + RCAS",L"",L"NVIDIA Image Scaling · NIS"};
-        int want=win.options_.superResolution?win.options_.srQuality:sr::Off;
-        for(int id=sr::Off;id<=sr::Nis;++id){
-            if(!sr::offered(win.vendor_,id))continue;
-            auto index=SendMessageW(q,CB_ADDSTRING,0,(LPARAM)names[id]);if(index<0)continue;
-            SendMessageW(q,CB_SETITEMDATA,index,id);
-            if(id==want)choose(q,(int)index);
+    void syncFormats(const std::wstring& key){
+        using namespace veyra::source;
+        const auto* current=currentFormat(key);
+        std::vector<Choice> res{{-1,L"",L"自动（推荐，最高清晰度与帧率）"}};
+        for(const auto& o:captureResolutionOptions(formats))res.push_back({0,o.id,o.label});
+        if(!key.empty()&&!current){
+            // Keep a saved format the list does not (yet) contain.
+            res.push_back({-2,L"\x1",formats.empty()?L"已保存的格式（读取中…）":L"已保存的格式（当前设备未提供，连接时改用自动）"});
+            setChoices(CapRes,res,-2);rebuildRates(nullptr);
+            setFormText(CapNote,formatNote);return;
         }
-        updateQualityNote();
+        setChoices(CapRes,res,-1,current?captureResolutionId(*current):L"");
+        rebuildRates(current);
+        setFormText(CapNote,formats.empty()?(formatNote.empty()?L"未读到此设备的格式，可点“刷新设备”重试。":formatNote):formatNote);
     }
+    void rebuildRates(const veyra::source::CaptureFormat* current){
+        using namespace veyra::source;
+        std::vector<Choice> rates,pixels;
+        if(current){
+            auto all=captureFrameRateOptions(formats,current);
+            for(const auto& o:captureVisibleFrameRates(all,captureFrameRateGroupId(*current),true))rates.push_back({0,o.id,o.label});
+            for(const auto& o:capturePixelOptions(formats,current)){
+                Choice c{0,o.id,o.label};
+                if(o.disabled){c.disabled=true;c.note=L"播放器不支持此尺寸或像素布局";}
+                else if(o.discouraged)c.note=L"压缩格式，画质与延迟较差";
+                pixels.push_back(c);
+            }
+        }else{rates.push_back({0,L"",L"自动"});pixels.push_back({0,L"",L"自动"});}
+        setChoices(CapRate,rates,0,current?captureFrameRateGroupId(*current):L"");
+        setChoices(CapPixel,pixels,0,current?current->key:L"");
+        EnableWindow(ctrl(CapRate),current!=nullptr);EnableWindow(ctrl(CapPixel),current!=nullptr);
+    }
+    // A new resolution or rate keeps the other axes when that combination exists.
+    void retargetFormat(veyra::source::CaptureFormatAxis axis,const std::wstring& id){
+        using namespace veyra::source;
+        const auto* current=currentFormat(chosenKey(CapPixel));
+        const CaptureFormat* next=nullptr;
+        if(axis==CaptureFormatAxis::Resolution){
+            if(id.empty()){rebuildRates(nullptr);return;}
+            next=retargetCaptureFormat(formats,current,axis,id);
+            if(!next)next=captureDefaultFrameRate(formats,id);
+        }else next=retargetCaptureFormat(formats,current,axis,id);
+        if(next&&!next->supported){
+            for(const auto& f:formats)if(captureResolutionId(f)==captureResolutionId(*next)&&captureFrameRateGroupId(f)==captureFrameRateGroupId(*next)&&f.supported){next=&f;break;}
+        }
+        rebuildRates(next);
+    }
+
+    // ---- per-backend choice lists ----
+    std::vector<Choice> srList(){
+        std::vector<Choice> out;
+        for(const auto& c:capplayer::Capabilities::srChoices())out.push_back(capChoice(int(c.quality),c.label,"sr"+std::to_string(c.quality)));
+        return out;
+    }
+    std::vector<Choice> targetList(){
+        using T=veyra::pipeline::SrTarget;
+        return {{int(T::Qhd),L"",L"2K（2560 × 1440）"},{int(T::Uhd4K),L"",L"4K（3840 × 2160）"},{int(T::Uhd5K),L"",L"5K"},
+                {int(T::Uhd6K),L"",L"6K"},{int(T::Uhd7K),L"",L"7K"},{int(T::Uhd8K),L"",L"8K（7680 × 4320）"}};
+    }
+    std::wstring fgProviderText(veyra::engine::FrameGenerationBackend b){
+        using B=veyra::engine::FrameGenerationBackend;
+        switch(b){
+        case B::Anr:return L"Apex Neural Rendering · 2X～6X · 视频估算输入；组件需自行放入，效果与速度以实际运行为准。";
+        case B::Vfg:return caps&&caps->gpu().ampere?L"RTX 30 VFG 为实验兼容，支持 2X～8X，实际画质与速度需实卡验证。":
+                L"VFG 支持 2X～8X 与低 / 中 / 高质量（及混合档）；6X～8X 为实验档，高倍高质量会增加处理时间。";
+        case B::Rife:return L"RIFE 4.26（3X 用 4.22 lite）经 DirectML 在任意 DirectX 12 显卡上运行，只用前后两帧；比 AMD FRC 清晰，GPU 占用与延迟略高。";
+        case B::AmdFrc:return L"AMD 驱动自带的视频补帧（AMF FRC），只用前后两帧估算运动，固定 2X。";
+        case B::Fsr4:return L"FSR 4 ML 需要 RX 9000 与支持的驱动，不可用时自动改用 FSR 3.1。";
+        case B::Fsr:return L"FSR 3.1 跨厂商补帧 · 最高 2X。";
+        case B::XeSS:return L"Intel 显卡为原生路径；其他显卡 2X 可用，3X / 4X 为实验解锁。";
+        case B::Dlss:break;
+        }
+        return L"NVIDIA RTX 补帧；倍率以运行库实际能力为准（RTX 40 最高 2X，RTX 50 最高 6X）。";
+    }
+    void rebuildMultipliers(veyra::engine::FrameGenerationBackend b,unsigned current){
+        using B=veyra::engine::FrameGenerationBackend;
+        const unsigned cap=caps&&hints?caps->fgMaxMultiplier(b,*hints):(b==B::Vfg?8u:6u);
+        std::vector<Choice> list{{1,L"",L"关闭"}};
+        for(unsigned m=2;m<=cap;++m){
+            if(b==B::Dlss&&m==5)continue; // DLSS runtime exposes 2/3/4/6
+            list.push_back({int(m),L"",std::to_wstring(m)+L"X"});
+        }
+        unsigned pick=current;
+        if(pick>cap)pick=cap;
+        if(b==B::Dlss&&pick==5)pick=4;
+        setChoices(FgMult,list,int(pick));
+        EnableWindow(ctrl(VfgQuality),b==B::Vfg);
+        setFormText(FgNote,fgProviderText(b));
+    }
+    void rebuildAaQuality(veyra::engine::AntiAliasMethod m,unsigned quality){
+        using M=veyra::engine::AntiAliasMethod;
+        std::vector<Choice> list;
+        if(m==M::Fxaa)list={{0,L"",L"中"},{1,L"",L"高"},{2,L"",L"极高"}};
+        else if(m==M::Smaa)list={{0,L"",L"低"},{1,L"",L"中"},{2,L"",L"高"},{3,L"",L"极高"}};
+        else list={{0,L"",L"—"}};
+        setChoices(AaQuality,list,int(std::min<unsigned>(quality,unsigned(list.size()-1))));
+        EnableWindow(ctrl(AaTemporal),m==M::Smaa);
+        EnableWindow(ctrl(AaMlaaThreshold),m==M::Mlaa);EnableWindow(ctrl(AaMlaaStrength),m==M::Mlaa);
+    }
+    void updateSrNote(){
+        const int q=chosenValue(SrAlgo,2);
+        std::wstring note;
+        if(auto k=cap("sr"+std::to_string(q));k&&!k->available)note=k->reason;
+        else if(q==0)note=L"DLSS 超分：时域重建，读取光流运动。";
+        else if(veyra::engine::rtxVideoSr(unsigned(q)))note=L"RTX 视频超分：标准适合压缩视频，高码率保留细节，流媒体清理最强。";
+        else if(q==int(veyra::engine::kVideoSrFsr))note=L"AMD FSR：跨厂商时域超分，可配合锐化。";
+        else if(q==int(veyra::engine::kVideoSrNis))note=L"NVIDIA Image Scaling：空间放大与锐化，非 AI。";
+        else if(veyra::engine::amdVideoSr(unsigned(q)))note=L"AMD VideoSR：AMD 驱动自带的视频超分。";
+        setFormText(SrNote,note);
+        EnableWindow(ctrl(DlssModel),q==0);EnableWindow(ctrl(FsrSharp),q==int(veyra::engine::kVideoSrFsr));
+    }
+
     void syncForm(){
         if(!win.settings_)return;
+        using namespace veyra::engine;
         sync=true;
-        const auto& o=win.options_;
-        fillList(ctrl(Dev),win.devices_,o.deviceId,L"自动选择视频设备");syncModes();
-        setText(ctrl(Profile),o.profile);setToggle(Osd,o.showOsd);setToggle(Info,o.persistentInfo);setToggle(EdgeAA,o.edgeAA);
-        syncQuality();choose(ctrl(FgBackend),o.rife?1:0);
-        choose(ctrl(Target),!o.frameGeneration?0:o.targetFps==60?1:o.targetFps==144?3:o.targetFps==240?4:2);
-        setToggle(AutoCrop,o.autoCrop);setToggle(Raw,o.original);setToggle(Pixel,o.integerScale);setToggle(Cover,o.cover);
-        setText(ctrl(Left),std::to_wstring(o.cropLeft));setText(ctrl(Top),std::to_wstring(o.cropTop));
-        setText(ctrl(Right),std::to_wstring(o.cropRight));setText(ctrl(Bottom),std::to_wstring(o.cropBottom));
-        setText(ctrl(Brightness),number(o.brightness,2));setText(ctrl(Contrast),number(o.contrast,2));setText(ctrl(Gamma),number(o.gamma,2));
-        fillList(ctrl(Input),inputs,o.inputId,L"自动匹配采集卡（未匹配则静音）");fillList(ctrl(Output),outputs,o.outputId,L"系统默认播放设备");
-        setToggle(Exclusive,o.exclusiveAudio);setToggle(Level,o.leveling);setToggle(Night,o.nightMode);
-        setText(ctrl(Volume),std::to_wstring((int)std::lround(100*o.volume)));setText(ctrl(Delay),std::to_wstring(o.audioDelayMs));
+        const auto& o=win.options_;const auto& s=o.settings;
+        // Device and capture.
+        {
+            std::vector<Choice> list{{-1,L"",L"自动选择视频设备"}};
+            for(const auto& d:win.devices_)list.push_back({0,d.first,d.second});
+            setChoices(Dev,list,-1,o.deviceId);
+        }
+        syncFormats(o.formatKey);
+        {
+            std::vector<Choice> list{{capui::kAudioAuto,L"",L"自动匹配采集卡音频"},{capui::kAudioFromVideo,L"",L"使用视频设备自带的音频"},{capui::kAudioOff,L"",L"关闭采集音频"}};
+            for(const auto& a:audioInputs)list.push_back({capui::kAudioDevice,a.first,a.second});
+            if(o.audio==capui::kAudioDevice&&std::none_of(audioInputs.begin(),audioInputs.end(),[&](const auto& a){return a.first==o.audioPath;}))
+                list.push_back({capui::kAudioDevice,o.audioPath,L"上次选择的音频输入（未连接）",L"插回设备后自动使用；连接时暂时静音"});
+            setChoices(CapAudio,list,o.audio,o.audio==capui::kAudioDevice?o.audioPath:L"");
+        }
+        setChoices(CapSpace,{{0,L"",L"传输：自动"},{1,L"",L"PQ（HDR10）"},{2,L"",L"HLG"},{3,L"",L"BT.709（SDR）"}},int(o.colorSpace));
+        setChoices(CapRange,{{0,L"",L"范围：自动"},{1,L"",L"有限范围（16–235）"},{2,L"",L"完整范围（0–255）"}},int(o.colorRange));
+        setText(ctrl(Profile),o.profile);
+        // Denoise / NR / AA.
+        setToggle(Denoise,s.videoDenoiseEnabled);
+        setText(ctrl(DnLuma),std::to_wstring(int(std::lround(s.videoDenoise.luma*100))));
+        setText(ctrl(DnChroma),std::to_wstring(int(std::lround(s.videoDenoise.chroma*100))));
+        setToggle(Nr,s.nr);
+        setChoices(NrRuntimeBox,{capChoice(2,L"社区 SF · RTX 20～50（需自行放入运行库）","nr2"),
+                              capChoice(3,L"NVIDIA 原版 · RTX 50（需自行放入运行库）","nr3"),
+                              capChoice(4,L"AMD NR · RX 7000 / 9000（需自行放入运行库）","nr4")},int(currentNrRuntime(s.nrRuntime)));
+        setText(ctrl(NrIntensity),std::to_wstring(int(std::lround(s.model.intensity*100))));
+        setFormText(NrNote,L"AI 降噪运行库不随安装包附带");
+        setToggle(Aa,s.antiAlias.enabled);
+        setChoices(AaMethod,{{0,L"",L"FXAA"},{1,L"",L"SMAA"},{2,L"",L"MLAA"},capChoice(3,L"DLAA（NVIDIA RTX）","dlaa")},int(s.antiAlias.method));
+        rebuildAaQuality(s.antiAlias.method,s.antiAlias.quality);
+        setText(ctrl(AaMlaaThreshold),number(s.antiAlias.mlaaThreshold,2));setText(ctrl(AaMlaaStrength),number(s.antiAlias.mlaaStrength,2));
+        setChoices(AaTemporal,{{0,L"",L"关闭"},{1,L"",L"T2x（实验）"},{2,L"",L"4x（实验）"}},int(s.antiAlias.temporal));
+        // Super resolution.
+        setToggle(SrOn,s.sr);
+        setChoices(SrAlgo,srList(),int(currentVideoSrQuality(s.videoSrQuality)));
+        setChoices(SrTarget,targetList(),int(s.srTarget));
+        setChoices(DlssModel,{{0,L"",L"DLSS 4 · K"},{1,L"",L"DLSS 4.5 · M"},{2,L"",L"DLSS 4.5 · L"}},int(s.dlssSrModel));
+        setText(ctrl(FsrSharp),std::to_wstring(s.fsrSrSharpness));
+        setToggle(SmartSr,s.smartSr);
+        updateSrNote();
+        setToggle(VideoHdr,s.videoHdr.enabled);
+        if(auto k=cap("hdr");k&&!k->available)setFormText(HdrNote,k->reason);else setFormText(HdrNote,L"");
+        setToggle(DualSr,s.dualSrEnabled);
+        setChoices(DualQuality,srList(),int(currentVideoSrQuality(s.dualSrQuality)));
+        setChoices(DualTarget,targetList(),int(s.dualSrTarget));
+        // Frame generation.
+        {
+            std::vector<Choice> list;
+            for(const auto& c:capplayer::Capabilities::fgChoices()){
+                auto ch=capChoice(int(c.backend),c.label,c.id);ch.danger=c.danger;ch.gold=c.gold;list.push_back(ch);
+            }
+            setChoices(FgBackend,list,int(s.frameGenerationBackend));
+        }
+        rebuildMultipliers(s.frameGenerationBackend,s.multiplier>1?s.multiplier:1);
+        setChoices(VfgQuality,{{0,L"",L"低"},{1,L"",L"中"},{2,L"",L"高"},{3,L"",L"高 + 中（混合）"},{4,L"",L"高 + 低（混合）"},{5,L"",L"中 + 低（混合）"}},int(s.vfgQuality));
+        setChoices(FlowBackend,{capChoice(0,L"NVIDIA 光流（NVOF）","flow0"),capChoice(1,L"AMD FidelityFX 光流","flow1"),capChoice(2,L"GPU DIS 光流（通用）","flow2")},int(s.opticalFlowBackend));
+        setChoices(ContentBox,{{int(ContentRate::Transport),L"",L"按传输帧率"},{int(ContentRate::Auto),L"",L"自动识别重复帧"},
+                            {int(ContentRate::Capture60To30),L"",L"采集 60 → 30（主机 30 帧游戏）"},{int(ContentRate::Capture60To30Original),L"",L"采集 60 → 30 · 保留原帧"}},
+                    int(currentContentRate(s.content)));
+        setToggle(FgAdaptive,s.fgAdaptive);setToggle(Pacing,s.pacingRepair);setToggle(MotionRefine,s.fgMotionRefine);setToggle(HudLock,s.hudLock);
+        setToggle(DlssgLite,s.dlssgLite);
+        if(HWND lite=ctrl(DlssgLite))EnableWindow(lite,!caps||caps->available("dlssglite"));setToggle(VfgAuto,s.vfgAutoRegulate);setToggle(FgStrict,s.fgStrictAdmission);
+        // Colour.
+        setToggle(ColorOn,s.color.enabled);
+        const float colorValues[]={s.color.exposure,s.color.contrast,s.color.highlights,s.color.shadows,s.color.whites,s.color.blacks,
+            s.color.temperature,s.color.tint,s.color.vibrance,s.color.saturation,s.color.texture,s.color.clarity,s.color.dehaze};
+        for(int i=0;i<13;++i)setText(ctrl(ColExposure+i),trimmed(colorValues[i],3));
+        setToggle(FlipVertical,s.captureFlipVertical);
+        // Sound.
+        {
+            std::vector<Choice> list{{0,L"",L"系统默认播放设备"}};
+            for(const auto& a:audioOutputs)list.push_back({1,a.first,a.second});
+            if(!o.outputId.empty()&&std::none_of(audioOutputs.begin(),audioOutputs.end(),[&](const auto& a){return a.first==o.outputId;}))
+                list.push_back({1,o.outputId,L"上次选择的播放设备（未连接）",L"设备回来后自动切回；期间使用系统默认"});
+            setChoices(AudioOut,list,0,o.outputId);
+        }
+        setText(ctrl(Volume),std::to_wstring((int)std::lround(100*o.volume)));
+        setToggle(MuteToggle,o.mute);setToggle(Stereo,o.forceStereo);
+        setChoices(AudioSyncBox,{{int(AudioSyncMode::Automatic),L"",L"自动（按画面处理延迟补偿）"},{int(AudioSyncMode::Manual),L"",L"手动偏移"},{int(AudioSyncMode::Off),L"",L"关闭"}},int(s.audioSync));
+        setText(ctrl(AudioOffset),std::to_wstring(s.audioOffsetMs));
+        setChoices(Ingress,{{0,L"",std::wstring(captureAudioIngressName(CaptureAudioIngress::Auto))},
+                            {1,L"",std::wstring(captureAudioIngressName(CaptureAudioIngress::PcmOnly))},
+                            {2,L"",std::wstring(captureAudioIngressName(CaptureAudioIngress::BitstreamPreferred))}},int(s.captureAudio));
         setFormText(AudioState,win.status_.audioMessage);
+        // Display.
+        const auto& p=o.presentation;
+        setChoices(DisplaySyncBox,{{int(DisplaySync::Automatic),L"",L"自动"},{int(DisplaySync::Vsync),L"",L"垂直同步"},{int(DisplaySync::Tearing),L"",L"允许撕裂（最低延迟）"}},int(p.display));
+        setChoices(OutRate,{{int(OutputRateMode::Off),L"",L"不限制"},{int(OutputRateMode::FollowDisplay),L"",L"跟随显示器"},{int(OutputRateMode::Custom),L"",L"自定义"}},int(p.outputRate));
+        setText(ctrl(OutFps),trimmed(p.customFps,3));
+        setToggle(LowQueue,p.enabled||p.nvidiaLowLatency!=NvidiaLowLatency::Off);setToggle(Vrr,p.variableRefresh);
+        setChoices(HdrOut,{{int(HdrOutputMode::Hdr10),L"",L"HDR10"},{int(HdrOutputMode::ScRgb),L"",L"scRGB（线性）"}},int(s.hdrOutputMode));
+        setToggle(ForceSdr,s.forceSdrPreview);
+        setToggle(Osd,o.showOsd);setToggle(Info,o.persistentInfo);
         sync=false;
     }
     void selectDevice(bool changedDevice){
-        win.options_.deviceId=selectedId(ctrl(Dev),win.devices_);
+        win.options_.deviceId=chosenKey(Dev);
         std::wstring profile=getText(ctrl(Profile));
         win.options_.profile=changedDevice||profile.empty()?L"默认":profile;
-        win.options_.modeIndex=-1;win.notify(Action::SelectDevice);
+        win.options_.formatKey.clear();win.notify(Action::SelectDevice);
     }
-    bool readNumber(int id,double minimum,double maximum,double& value,bool integer){
+    bool readNumber(int id,double minimum,double maximum,double& value,bool integer,int pageOf){
         auto str=getText(ctrl(id));wchar_t* end=nullptr;
         value=std::wcstod(str.c_str(),&end);
         bool parsed=end!=str.c_str();
         while(*end&&std::iswspace(*end))++end;
         if(parsed&&!*end&&std::isfinite(value)&&value>=minimum&&value<=maximum&&(!integer||value==std::trunc(value)))return true;
-        switchPage(id==Volume||id==Delay?3:2);SetFocus(ctrl(id));SendMessageW(ctrl(id),EM_SETSEL,0,-1);
+        switchPage(pageOf);SetFocus(ctrl(id));SendMessageW(ctrl(id),EM_SETSEL,0,-1);
         auto msg=L"请输入有效数值，范围 "+number(minimum,integer?0:2)+L" 至 "+number(maximum,integer?0:2)+L"。";
         MessageBoxW(win.settings_,msg.c_str(),L"参数无效",MB_OK|MB_ICONINFORMATION);return false;
     }
     bool applyForm(){
+        using namespace veyra::engine;
         Options next=win.options_;
+        auto& s=next.settings;
         auto profile=getText(ctrl(Profile));if(profile.empty())profile=L"默认";
         if(profile!=next.profile){
             switchPage(0);MessageBoxW(win.settings_,L"请先点击“切换 / 新建档”，再编辑此档的设置。",L"配置档",MB_OK);return false;
         }
-        int mode=selected(ctrl(Mode))-1;next.modeIndex=mode>=0&&(size_t)mode<modes.size()?modes[mode].first:-1;
-        next.showOsd=toggled(Osd);next.persistentInfo=toggled(Info);next.edgeAA=toggled(EdgeAA);
-        int q=(int)SendMessageW(ctrl(Quality),CB_GETITEMDATA,selected(ctrl(Quality)),0),t=selected(ctrl(Target));int targets[]={0,60,120,144,240};
-        next.superResolution=q>0 && sr::offered(win.vendor_,q);if(next.superResolution)next.srQuality=q;
-        next.rife=selected(ctrl(FgBackend))==1;
-        next.frameGeneration=t>0;if(t>0&&t<5)next.targetFps=targets[t];
-        next.autoCrop=toggled(AutoCrop);next.original=toggled(Raw);next.integerScale=toggled(Pixel);next.cover=toggled(Cover);
-        double val;
-        int* edges[]={&next.cropLeft,&next.cropTop,&next.cropRight,&next.cropBottom};
-        for(int i=0;i<4;++i){if(!readNumber(Left+i,-8192,8192,val,true))return false;*edges[i]=(int)val;}
-        if(!readNumber(Brightness,-.5,.5,val,false))return false;
-        next.brightness=(float)val;
-        if(!readNumber(Contrast,.5,2,val,false))return false;
-        next.contrast=(float)val;
-        if(!readNumber(Gamma,.5,2,val,false))return false;
-        next.gamma=(float)val;
-        next.inputId=selectedId(ctrl(Input),inputs);next.outputId=selectedId(ctrl(Output),outputs);
-        next.exclusiveAudio=toggled(Exclusive);next.leveling=toggled(Level);next.nightMode=toggled(Night);
-        if(!readNumber(Volume,0,100,val,true))return false;
-        next.volume=(float)(val/100);
-        if(!readNumber(Delay,-500,500,val,true))return false;
-        next.audioDelayMs=(int)val;win.setOptions(next);win.notify(Action::ApplyOptions);
-        // Applying with interpolation on is also an explicit request to leave
-        // an overload pause, even when no FG setting itself changed.
-        if(next.frameGeneration&&win.status_.flowOverloaded)win.notify(Action::RetryFrameGeneration);
+        double v=0;
+        // Capture connection.
+        if(const int res=chosenValue(CapRes,-1);res==-1)next.formatKey.clear();
+        else if(res!=-2)next.formatKey=chosenKey(CapPixel); // -2: keep the saved key
+        next.audio=chosenValue(CapAudio,capui::kAudioAuto);next.audioPath=next.audio==capui::kAudioDevice?chosenKey(CapAudio):L"";
+        next.colorSpace=unsigned(chosenValue(CapSpace));next.colorRange=unsigned(chosenValue(CapRange));
+        // Denoise / NR / AA.
+        s.videoDenoiseEnabled=toggled(Denoise);
+        if(!readNumber(DnLuma,0,100,v,true,1))return false; s.videoDenoise.luma=float(v/100);
+        if(!readNumber(DnChroma,0,100,v,true,1))return false; s.videoDenoise.chroma=float(v/100);
+        s.nr=toggled(Nr);s.nrRuntime=NrRuntime(chosenValue(NrRuntimeBox,2));
+        for(uint32_t i=0;i<s.nrLayerCount&&i<s.nrLayers.size();++i)s.nrLayers[i].runtime=s.nrRuntime;
+        if(!readNumber(NrIntensity,0,100,v,true,1))return false; s.model.intensity=float(v/100);
+        s.antiAlias.enabled=toggled(Aa);s.antiAlias.method=AntiAliasMethod(chosenValue(AaMethod,1));
+        s.antiAlias.quality=uint8_t(chosenValue(AaQuality));
+        if(!readNumber(AaMlaaThreshold,.02,.30,v,false,1))return false; s.antiAlias.mlaaThreshold=float(v);
+        if(!readNumber(AaMlaaStrength,0,1,v,false,1))return false; s.antiAlias.mlaaStrength=float(v);
+        s.antiAlias.temporal=s.antiAlias.method==AntiAliasMethod::Smaa?AntiAliasTemporal(chosenValue(AaTemporal)):AntiAliasTemporal::Off;
+        // Super resolution.
+        s.sr=toggled(SrOn);s.videoSrQuality=uint32_t(chosenValue(SrAlgo,int(kDefaultVideoSrQuality)));
+        s.srTarget=veyra::pipeline::SrTarget(chosenValue(SrTarget,1));s.dlssSrModel=uint32_t(chosenValue(DlssModel));
+        if(!readNumber(FsrSharp,0,100,v,true,2))return false; s.fsrSrSharpness=uint32_t(v);
+        s.smartSr=toggled(SmartSr)&&ngxVideoSr(s.videoSrQuality);
+        s.videoHdr.enabled=toggled(VideoHdr);
+        s.dualSrEnabled=toggled(DualSr);s.dualSrQuality=uint32_t(chosenValue(DualQuality,int(kDefaultVideoSrQuality)));
+        s.dualSrTarget=veyra::pipeline::SrTarget(chosenValue(DualTarget,1));
+        if(s.dualSrEnabled&&s.srPrescale==veyra::pipeline::SrPrescale::Off)s.srPrescale=veyra::pipeline::SrPrescale::P1080;
+        // Frame generation.
+        s.frameGenerationBackend=FrameGenerationBackend(chosenValue(FgBackend,0));
+        s.multiplier=uint32_t(std::max(1,chosenValue(FgMult,1)));
+        if(s.multiplier>1)next.lastMultiplier=s.multiplier;
+        s.vfgQuality=uint32_t(chosenValue(VfgQuality,1));
+        s.opticalFlowBackend=OpticalFlowBackend(chosenValue(FlowBackend,2));
+        s.content=ContentRate(chosenValue(ContentBox,0));
+        s.fgAdaptive=toggled(FgAdaptive);s.pacingRepair=toggled(Pacing);s.fgMotionRefine=toggled(MotionRefine);s.hudLock=toggled(HudLock);
+        s.dlssgLite=toggled(DlssgLite);s.vfgAutoRegulate=toggled(VfgAuto);s.fgStrictAdmission=toggled(FgStrict);
+        // Colour.
+        s.color.enabled=toggled(ColorOn);
+        float* colorFields[]={&s.color.exposure,&s.color.contrast,&s.color.highlights,&s.color.shadows,&s.color.whites,&s.color.blacks,
+            &s.color.temperature,&s.color.tint,&s.color.vibrance,&s.color.saturation,&s.color.texture,&s.color.clarity,&s.color.dehaze};
+        for(int i=0;i<13;++i){
+            if(!readNumber(ColExposure+i,i==0?-5:-100,i==0?5:100,v,false,4))return false;
+            *colorFields[i]=float(v);
+        }
+        s.captureFlipVertical=toggled(FlipVertical);
+        // Sound.
+        next.outputId=chosenKey(AudioOut);next.mute=toggled(MuteToggle);next.forceStereo=toggled(Stereo);
+        if(!readNumber(Volume,0,100,v,true,5))return false; next.volume=float(v/100);
+        s.audioSync=AudioSyncMode(chosenValue(AudioSyncBox));
+        if(!readNumber(AudioOffset,-250,250,v,true,5))return false; s.audioOffsetMs=int32_t(v);
+        s.captureAudio=CaptureAudioIngress(chosenValue(Ingress));
+        // Display.
+        auto& p=next.presentation;
+        p.display=DisplaySync(chosenValue(DisplaySyncBox,2));p.outputRate=OutputRateMode(chosenValue(OutRate));
+        if(!readNumber(OutFps,1,1000,v,false,6))return false; p.customFps=v;
+        // DXGI low queue on every GPU; NVIDIA additionally gets its driver low-latency mode.
+        p.enabled=toggled(LowQueue);p.nvidiaLowLatency=p.enabled?NvidiaLowLatency::On:NvidiaLowLatency::Off;p.variableRefresh=toggled(Vrr);
+        s.hdrOutputMode=HdrOutputMode(chosenValue(HdrOut));s.forceSdrPreview=toggled(ForceSdr);
+        next.showOsd=toggled(Osd);next.persistentInfo=toggled(Info);
+        if(auto error=s.validate();!error.empty()){
+            MessageBoxW(win.settings_,(L"设置组合无效："+std::wstring(error.begin(),error.end())).c_str(),L"设置",MB_OK|MB_ICONINFORMATION);return false;
+        }
+        win.setOptions(next);win.notify(Action::ApplyOptions);
         return true;
     }
     // Hit-test in screen pixels, including the dock's visible portion outside
@@ -860,41 +1226,68 @@ struct Window::Impl {
                 }
                 return;
             }
-            if(event==CBN_SELCHANGE||event==CBN_CLOSEUP||event==CBN_DROPDOWN)
+            if(event==CBN_CLOSEUP||event==CBN_DROPDOWN){if(HWND c=ctrl(id))InvalidateRect(c,nullptr,FALSE);return;}
+            if(event==CBN_SELCHANGE){
                 if(HWND c=ctrl(id))InvalidateRect(c,nullptr,FALSE);
+                if(sync)return;
+                if(!acceptSelection(id))return;
+                using veyra::source::CaptureFormatAxis;
+                switch(id){
+                case Dev:selectDevice(true);break;
+                case CapRes:if(chosenValue(CapRes,-1)!=-2)retargetFormat(CaptureFormatAxis::Resolution,chosenValue(CapRes,-1)==-1?L"":chosenKey(CapRes));break;
+                case CapRate:retargetFormat(CaptureFormatAxis::FrameRate,chosenKey(CapRate));break;
+                case FgBackend:rebuildMultipliers(veyra::engine::FrameGenerationBackend(chosenValue(FgBackend)),unsigned(std::max(1,chosenValue(FgMult,1))));break;
+                case AaMethod:rebuildAaQuality(veyra::engine::AntiAliasMethod(chosenValue(AaMethod,1)),unsigned(chosenValue(AaQuality)));break;
+                case SrAlgo:updateSrNote();break;
+                default:break;
+                }
+                return;
+            }
         }
         // A fast second click on an owner-drawn button arrives as BN_DOUBLECLICKED.
         if(isToggle(id)){if(win.settings_&&(event==BN_CLICKED||event==BN_DOUBLECLICKED))setToggle(id,!toggles[id]);return;}
-        if(id!=Dev && id!=Quality && event!=BN_CLICKED)return;
+        if(event!=BN_CLICKED)return;
         switch(id){
         case Shot:win.notify(Action::Snapshot);break;
         case Record:win.notify(Action::ToggleRecord);break;
-        case Sr:o.superResolution=!o.superResolution;win.notify(Action::ToggleSuperResolution);break;
+        case Sr:o.settings.sr=!o.settings.sr;reflectDock();win.notify(Action::ToggleSuperResolution);break;
         case Flow:
-            // While paused by overload, the button reads "重试": one click
-            // resumes. It must not silently become "off".
-            if(o.frameGeneration&&win.status_.flowOverloaded){
-                win.notify(Action::RetryFrameGeneration);win.presentMessage(L"正在重新开启补帧…");
-            }else {o.frameGeneration=!o.frameGeneration;win.notify(Action::ToggleFrameGeneration);}
-            break;
-        case Mute:o.mute=!o.mute;win.notify(Action::ToggleMute);break;
-        case VolDown:case VolUp:o.volume=std::clamp(o.volume+(id==VolUp?.05f:-.05f),0.f,1.f);win.notify(Action::ApplyOptions);break;
-        case Original:o.original=!o.original;win.notify(Action::ApplyOptions);win.presentMessage(o.original?L"原始画面 · 已绕过裁切":L"已恢复配置档裁切");break;
+            if(o.settings.multiplier>1){o.lastMultiplier=o.settings.multiplier;o.settings.multiplier=1;}
+            else{
+                unsigned m=std::max(2u,o.lastMultiplier);
+                if(caps&&hints)m=std::min(m,caps->fgMaxMultiplier(o.settings.frameGenerationBackend,*hints));
+                if(o.settings.frameGenerationBackend==veyra::engine::FrameGenerationBackend::Dlss&&m==5)m=4;
+                o.settings.multiplier=std::max(2u,m);
+            }
+            reflectDock();win.notify(Action::ToggleFrameGeneration);break;
+        case Mute:o.mute=!o.mute;reflectDock();win.notify(Action::ToggleMute);break;
+        case VolDown:case VolUp:o.volume=std::clamp(o.volume+(id==VolUp?.05f:-.05f),0.f,1.f);reflectDock();win.notify(Action::ApplyOptions);break;
         case Full:win.setFullscreen(!win.fullscreen_);win.notify(Action::ToggleFullscreen);break;
         case Settings:win.openSettings();break;
-        case Dev:if(!sync&&event==CBN_SELCHANGE)selectDevice(true);break;
         case SwitchProfile:selectDevice(false);break;
         case Rescan:win.notify(Action::Refresh);break;
         case Folder:win.notify(Action::ChooseFolder);break;
-        case Quality:if(!sync&&event==CBN_SELCHANGE)updateQualityNote();break;
         case Apply:if(!applyForm())return;
             [[fallthrough]];
         case Cancel:ShowWindow(win.settings_,SW_HIDE);SetFocus(win.root_);break;
-        case TabDev:case TabVideo:case TabPicture:case TabAudio:switchPage(id-TabDev);break;
-        default:return;
+        default:
+            if(id>=TabDev&&id<TabDev+pageCount){switchPage(id-TabDev);break;}
+            return;
         }
         checkLeave();
         if(win.menu_)InvalidateRect(win.menu_,nullptr,FALSE);
+    }
+    // Dock changes while the modeless settings form is open: update its
+    // fields too, so Apply does not write the stale form values back.
+    void reflectDock(){
+        if(!win.settings_||!IsWindowVisible(win.settings_))return;
+        const auto& o=win.options_;
+        const bool wasSync=sync;sync=true;
+        setToggle(SrOn,o.settings.sr);setToggle(MuteToggle,o.mute);
+        setText(ctrl(Volume),std::to_wstring((int)std::lround(100*o.volume)));
+        rebuildMultipliers(veyra::engine::FrameGenerationBackend(chosenValue(FgBackend,int(o.settings.frameGenerationBackend))),
+                           std::max(1u,o.settings.multiplier));
+        sync=wasSync;
     }
     void updateToast(const std::wstring& t) {
         if(!toast || !win.root_)return;
@@ -1007,25 +1400,21 @@ void Window::positionDock(){
     SetWindowPos(menu_,nullptr,x,y,dw,dh,SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOOWNERZORDER);
     if(prev.right-prev.left!=dw||prev.bottom-prev.top!=dh)impl_->layoutDock();
 }
-void Window::setAdapterVendor(unsigned vendor){
-    vendor_=vendor;setOptions(options_);
+void Window::setCapabilities(const capplayer::Capabilities* caps,const capplayer::FgRuntimeHints* hints){
+    impl_->caps=caps;impl_->hints=hints;
+    if(settings_&&!IsWindowVisible(settings_))impl_->syncForm();
 }
 void Window::setOptions(const Options&o){
     options_=o;
-    // A profile can survive moving the disk to a different computer. Never
-    // substitute a different enhancement silently after a GPU change.
-    if(options_.srQuality==sr::Off||!sr::offered(vendor_,options_.srQuality)){
-        options_.superResolution=false;
-        options_.srQuality=sr::fsrOnly(vendor_)?sr::Fsr1:sr::EdgeBalanced;
-    }
     if(!menu_)return;
-    if(settings_)impl_->syncForm();
+    // A visible form keeps what the user is editing; engine rollbacks reach it on next open.
+    if(settings_&&!IsWindowVisible(settings_))impl_->syncForm();
     InvalidateRect(menu_,nullptr,FALSE);impl_->updateVisibility();
 }
 void Window::setStatus(const Status&s){
     bool audioChange=s.audioMessage!=status_.audioMessage;
     bool changedState=s.live!=status_.live || s.message!=status_.message;
-    bool changedDock=s.recording!=status_.recording || s.flowActive!=status_.flowActive || s.flowOverloaded!=status_.flowOverloaded || s.srActive!=status_.srActive;
+    bool changedDock=s.recording!=status_.recording || s.flowActive!=status_.flowActive || s.srActive!=status_.srActive;
     status_=s;
     if(!menu_)return;
     if(changedState){impl_->updateVisibility();InvalidateRect(impl_->empty,nullptr,FALSE);}
@@ -1034,16 +1423,25 @@ void Window::setStatus(const Status&s){
     if(audioChange&&settings_)impl_->setFormText(AudioState,s.audioMessage);
 }
 void Window::setDevices(const Devices& d){
-    devices_=d;if(settings_)fillList(impl_->ctrl(Dev),d,options_.deviceId,L"自动选择视频设备");
+    devices_=d;
+    if(settings_&&!IsWindowVisible(settings_))impl_->syncForm();
+    else if(settings_){
+        std::vector<Impl::Choice> list{{-1,L"",L"自动选择视频设备"}};
+        for(const auto& x:d)list.push_back({0,x.first,x.second});
+        impl_->setChoices(Dev,list,-1,options_.deviceId);
+    }
 }
-void Window::setModes(const std::vector<std::pair<int,std::wstring>>& m){
-    impl_->modes=m;if(settings_)impl_->syncModes();
+void Window::setFormats(const std::vector<veyra::source::CaptureFormat>& f,const std::wstring& note){
+    impl_->formats=f;impl_->formatNote=note;
+    if(settings_)impl_->syncFormats(options_.formatKey);
 }
-void Window::setAudioEndpoints(const Devices& i,const Devices& o){
-    impl_->inputs=i;impl_->outputs=o;
-    if(!settings_)return;
-    fillList(impl_->ctrl(Input),i,options_.inputId,L"自动匹配采集卡（未匹配则静音）");
-    fillList(impl_->ctrl(Output),o,options_.outputId,L"系统默认播放设备");
+void Window::setAudioInputs(const Devices& i){
+    impl_->audioInputs=i;
+    if(settings_&&!IsWindowVisible(settings_))impl_->syncForm();
+}
+void Window::setAudioOutputs(const Devices& o){
+    impl_->audioOutputs=o;
+    if(settings_&&!IsWindowVisible(settings_))impl_->syncForm();
 }
 void Window::setAspect(double a){
     // A detected crop / changed source is a renderer concern, never a request
@@ -1178,7 +1576,7 @@ LRESULT CALLBACK Window::rootProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     }
     case WM_KEYDOWN:
         if(!(lp&(1L<<30))){
-            int id=wp==VK_F11?Full:wp==VK_F2?Settings:wp=='M'?Mute:wp=='O'?Original:wp=='P'?Shot:wp=='R'?Record:0;
+            int id=wp==VK_F11?Full:wp==VK_F2?Settings:wp=='M'?Mute:wp=='P'?Shot:wp=='R'?Record:0;
             if(wp==VK_ESCAPE&&self->fullscreen_)id=Full;
             if(id){i.command(id,0);return 0;}
         }
@@ -1207,7 +1605,12 @@ LRESULT CALLBACK Window::panelProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
         }break;
     case WM_PAINT:i.paint(h);return 0;
     case WM_ERASEBKGND:return 1;
-    case WM_DRAWITEM:if(h==self->settings_&&lp&&i.drawButton(*(DRAWITEMSTRUCT*)lp))return TRUE;break;
+    case WM_DRAWITEM:
+        if(h==self->settings_&&lp){
+            auto& d=*(DRAWITEMSTRUCT*)lp;
+            if(i.drawButton(d)||i.drawComboItem(d))return TRUE;
+        }break;
+    case WM_MEASUREITEM:if(h==self->settings_&&lp&&i.measureComboItem(*(MEASUREITEMSTRUCT*)lp))return TRUE;break;
     case WM_CTLCOLORSTATIC:case WM_CTLCOLORBTN:
         if(h==self->settings_){SetBkColor((HDC)wp,sBg);SetTextColor((HDC)wp,sText);return (LRESULT)i.bgBrush;}break;
     case WM_CTLCOLOREDIT:case WM_CTLCOLORLISTBOX:

@@ -1,26 +1,32 @@
-CapPlayer 0.1.4 — binary build notices
-The MinGW distribution statically links the GCC C++/exception runtime and the
-MinGW-w64 CRT/winpthreads. The GCC Runtime Library Exception 3.1 is described
-in GCC.txt (GPL text in GPL-3.txt). MinGW-w64.txt includes the relevant upstream
-notices. The self-extractor and installer UI are built with NSIS (NSIS.txt).
-See https://gcc.gnu.org/onlinedocs/libstdc++/manual/license.html
-and https://www.mingw-w64.org/license/ .
-Microsoft Windows system DLLs (MF/WIC/D3D11/WASAPI etc.) are system
-prerequisites, not bundled redistributables. Neither installer includes
-NVIDIA DLSS/NGX binaries or neural-rendering weights. AMD FSR 1 EASU/RCAS shader source from GPUOpen
-is embedded in the executable (see AMD-FSR.txt). A local compile guard around an unused
-PQ helper accommodates D3DCompiler; the FSR arithmetic is unchanged. The EdgeNet and FlowFuse model weights
-are fitted by this project's shaders/train.py from synthetic data.
+CapPlayer 0.2.0 — licence and third-party notices
 
-NVIDIA Image Scaling SDK 1.0.3 shaders and coefficient/configuration header
-are embedded (MIT; see NVIDIA-NIS.txt). They are not DLSS or RTX Video.
-The RIFE DirectML adapter uses ONNX Runtime C API headers (MIT;
-see ONNX-Runtime.txt). The slim installer and source archive omit RIFE
-weights and their runtime DLLs. The Windows x64 RIFE installer also
-includes the Practical-RIFE 4.26 model exported by vs-mlrt (see
-Practical-RIFE.txt), the ONNX Runtime 1.24.4 DirectML distribution
-and Microsoft DirectML 1.15.4 for use with CapPlayer on Windows.
-See runtime/rife-bundled/notices in that installation for the Microsoft
-packages' licenses and third-party notices. DirectML is governed by
-Microsoft's own terms, not the MIT license. For provenance and optional
-manual installation, see docs/RIFE.md.
+CapPlayer is free software under the GNU General Public License version 3
+only (LICENSE.txt). Its picture and frame-generation engine is the Veyra
+engine (https://github.com/Likely7/Veyra-NRVideo, GPL-3.0-only, commit
+f8e88cd2), vendored in the source archive under veyra/. Veyra's own
+third-party notices are in licenses/VEYRA-THIRD_PARTY_NOTICES.md. The
+complete corresponding source is published as CapPlayer-0.2.0-source.zip.
+
+Bundled runtimes (unmodified; each keeps its own licence in licenses/):
+- FFmpeg 8.1.3 shared libraries, GPL build by BtbN FFmpeg-Builds
+  (licenses/FFMPEG-LICENSE.txt). Source: https://github.com/BtbN/FFmpeg-Builds
+- AMD FidelityFX SDK 2.3.0 upscaler and frame-generation DLLs, AMD-signed.
+- Intel XeSS SDK 3.0.2 (libxess, libxess_fg, libxell), Intel-signed.
+- NVIDIA package only: DLSS SDK 310.9.16 (nvngx_dlss), DLSS-G 310.9.1
+  (nvngx_dlssg), RTX Video SDK 1.1 (nvngx_vsr, nvngx_truehdr) and the NVIDIA
+  Video Effects runtime for Video Frame Generation and VideoSuperRes, all
+  NVIDIA-signed. NVIDIA software, AI-product and model terms apply
+  (licenses/NVIDIA_*.txt/pdf, licenses/nvidia-vfg/).
+- Magewell MWCapture SDK runtime (Pro Capture low-latency path).
+- Face detector models for the beauty node (OpenCV Zoo YuNet MIT,
+  MediaPipe Apache-2.0).
+- Microsoft Visual C++ runtime DLLs (app-local redistribution).
+
+Not bundled: community or modified NVIDIA runtimes (NR builds, DLSS-G kernel
+patches, NVIDIA App OTA copies), AMD NR (lmxxf / RDNA3 via ZLUDA), ANR frame
+generation and RIFE models. CapPlayer never downloads components; users who
+choose to use them place the files themselves (see README).
+
+Build-time only (not redistributed): NVIDIA DLSS SDK static NGX library,
+nv-codec-headers, CUDA driver API headers, AMD AMF SDK headers, ONNX Runtime
+and DirectML headers, Microsoft CRT/Windows SDK (via xwin), DXC.

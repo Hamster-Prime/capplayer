@@ -1,3 +1,5 @@
+> **注意：本文描述 0.1.x 的 D3D11 渲染器（EdgeNet / FlowFuse / 内置 RIFE）。0.2.0 起画质与补帧改用 Veyra 引擎，见 [ENGINE.md](ENGINE.md)。**
+
 # 视频：哪些运算真的在跑
 
 程序内置的两个小模型由本仓库训练，不会下载权重、启动推理服务或联系厂商。**它们是实验性模型，不是 FSR、XeSS、DLSS、RTX Video 或 NVIDIA Optical Flow SDK 的封装。** 目前支持 SDR（RGB32 / BGRA8）与具有 D3D11 feature level 11.0 的 GPU。Windows N 版需要 Media Feature Pack。

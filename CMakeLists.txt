@@ -1,99 +1,39 @@
-cmake_minimum_required(VERSION 3.20)
-project(CapPlayer VERSION 0.1.4 LANGUAGES CXX)
-set(CMAKE_CXX_STANDARD 17)
+cmake_minimum_required(VERSION 3.24)
+project(CapPlayer VERSION 0.2.0 LANGUAGES C CXX)
+# CapPlayer 0.2: a Win32 capture-card shell on the Veyra engine (GPL-3.0-only).
+# MSVC ABI only: Visual Studio 2022, or the clang-cl cross toolchain in
+# cmake/clang-cl-msvc.cmake. Vendor SDKs live in third_party_local/ (see README).
+if(NOT WIN32 OR NOT MSVC)
+  message(FATAL_ERROR "CapPlayer 0.2 builds with MSVC or clang-cl (cmake/clang-cl-msvc.cmake)")
+endif()
+enable_language(RC)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-include(CTest)
-if(MSVC)
-  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-  add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/utf-8;/W4;/permissive->")
-endif()
-if(BUILD_TESTING)
-  foreach(t IN ITEMS audio_dsp video_core flow_timing rife_worker parallel_rows)
-    add_executable(${t}_test tests/${t}_test.cpp)
-    target_include_directories(${t}_test PRIVATE src)
-    if(MSVC)
-      target_compile_options(${t}_test PRIVATE /UNDEBUG)
-    else()
-      target_compile_options(${t}_test PRIVATE -UNDEBUG)
-    endif()
-    add_test(NAME ${t} COMMAND ${t}_test)
-  endforeach()
-endif()
-if(BUILD_TESTING)
-  find_package(Threads REQUIRED)
-  target_link_libraries(rife_worker_test PRIVATE Threads::Threads)
-  target_link_libraries(parallel_rows_test PRIVATE Threads::Threads)
-endif()
-if(WIN32)
-  enable_language(RC)
-  add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
-  add_executable(CapPlayer WIN32 src/main.cpp src/config.cpp src/audio.cpp src/video.cpp
-    src/video_gpu.cpp src/rife_backend.cpp src/export.cpp src/ui.cpp packaging/capplayer.rc)
-  target_include_directories(CapPlayer PRIVATE src packaging)
-  # Common Controls 6 (themed native controls) for the player only.
-  if(MSVC)
-    target_sources(CapPlayer PRIVATE packaging/capplayer.manifest)
-  else()
-    set_source_files_properties(packaging/capplayer.rc PROPERTIES
-      COMPILE_DEFINITIONS CAPPLAYER_RC_MANIFEST
-      OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/packaging/capplayer.manifest")
-  endif()
-  target_link_libraries(CapPlayer PRIVATE bcrypt d3d11 dxgi d3dcompiler mf mfplat mfreadwrite mfuuid
-    avrt setupapi ole32 uuid windowscodecs user32 gdi32 advapi32 shell32 comctl32)
-  if(MINGW)
-    target_link_options(CapPlayer PRIVATE -municode -static -s)
-  endif()
-  # Embed the same self-contained vendor shader sources in product and GPU tests.
-  function(embed_scalers target)
-    target_sources(${target} PRIVATE shaders/fsr.rc shaders/nis.rc src/nis_gpu.cpp)
-    target_include_directories(${target} PRIVATE shaders)
-  endfunction()
-  set_source_files_properties(shaders/fsr.rc PROPERTIES OBJECT_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/amd/ffx_a.h;${CMAKE_CURRENT_SOURCE_DIR}/shaders/amd/ffx_fsr1.h")
-  set_source_files_properties(shaders/nis.rc PROPERTIES OBJECT_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nis/NIS_Main.hlsl;${CMAKE_CURRENT_SOURCE_DIR}/shaders/nis/NIS_Scaler.h")
-  embed_scalers(CapPlayer)
-  install(TARGETS CapPlayer RUNTIME DESTINATION .)
-endif()
-if(WIN32 AND BUILD_TESTING)
-  add_executable(rife_backend_test tests/rife_backend_test.cpp src/rife_backend.cpp)
-  target_include_directories(rife_backend_test PRIVATE src)
-  target_link_libraries(rife_backend_test PRIVATE bcrypt)
-  add_test(NAME rife_reject_wrong_weights COMMAND rife_backend_test --corrupt)
-  add_test(NAME rife_missing_runtime COMMAND rife_backend_test --missing)
-  add_executable(config_test tests/config_test.cpp src/config.cpp)
-  target_include_directories(config_test PRIVATE src)
-  target_link_libraries(config_test PRIVATE advapi32)
-  add_test(NAME config COMMAND config_test)
-  add_executable(startup_test tests/startup_test.cpp)
-  add_dependencies(startup_test CapPlayer)
-  add_test(NAME startup COMMAND startup_test $<TARGET_FILE:CapPlayer>)
-  add_executable(ui_export_smoke tests/ui_export_smoke.cpp src/ui.cpp src/export.cpp)
-  target_include_directories(ui_export_smoke PRIVATE src)
-  target_link_libraries(ui_export_smoke PRIVATE mfplat mfreadwrite mfuuid ole32 uuid windowscodecs comctl32 user32 gdi32 vfw32)
-  add_test(NAME ui_export_smoke COMMAND ui_export_smoke)
-  if(MINGW)
-    target_link_options(rife_backend_test PRIVATE -static)
-    target_link_options(ui_export_smoke PRIVATE -static)
-    target_link_options(config_test PRIVATE -static)
-    target_link_options(startup_test PRIVATE -static -municode)
-  endif()
-endif()
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-if(WIN32 AND BUILD_TESTING)
-  add_executable(audio_windows_smoke tests/audio_windows_smoke.cpp src/audio.cpp)
-  target_link_libraries(audio_windows_smoke PRIVATE avrt setupapi ole32 uuid)
-  add_test(NAME endpoints COMMAND audio_windows_smoke)
-  add_executable(video_gpu_test tests/video_gpu_test.cpp src/video_gpu.cpp)
-  target_link_libraries(video_gpu_test PRIVATE d3d11 dxgi d3dcompiler user32)
-  add_executable(video_bench tests/video_bench.cpp src/video_gpu.cpp)
-  target_link_libraries(video_bench PRIVATE d3d11 dxgi d3dcompiler user32)
-  embed_scalers(video_gpu_test)
-  embed_scalers(video_bench)
-  # Run explicitly on an interactive Windows machine with a D3D11 GPU.
-  if(MINGW)
-    foreach(t audio_windows_smoke video_gpu_test video_bench audio_dsp_test video_core_test flow_timing_test rife_worker_test parallel_rows_test)
-      target_link_options(${t} PRIVATE -static)
-    endforeach()
-  endif()
+add_subdirectory(veyra)
+
+add_executable(CapPlayer WIN32
+  src/main.cpp src/config.cpp src/ui.cpp src/capabilities.cpp
+  packaging/capplayer.rc packaging/capplayer.manifest)
+target_include_directories(CapPlayer PRIVATE src packaging)
+target_compile_options(CapPlayer PRIVATE /utf-8)
+target_compile_definitions(CapPlayer PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+if(TARGET veyra_nvof AND EXISTS "${VEYRA_NVOF_SDK_ROOT}/NvOFInterface/nvOpticalFlowD3D12.h")
+  target_compile_definitions(CapPlayer PRIVATE CAPPLAYER_HAS_NVOF=1)
 endif()
+target_link_libraries(CapPlayer PRIVATE veyra_engine shell32 ole32 user32 gdi32 comctl32 advapi32 dwmapi)
+
+# Link check of the whole engine without capture hardware or a GPU.
+add_executable(capplayer_engine_link_probe tests/engine_link_probe.cpp)
+target_link_libraries(capplayer_engine_link_probe PRIVATE veyra_engine)
+
+# Staged install tree next to the build: exe, shaders, FFmpeg and the official
+# vendor runtimes (see packaging/stage_runtime.py). Not part of the default build.
+add_custom_target(stage
+  COMMAND ${CMAKE_COMMAND} -E env python3 ${CMAKE_CURRENT_SOURCE_DIR}/packaging/stage_runtime.py
+    --exe $<TARGET_FILE:CapPlayer> --shaders ${CMAKE_BINARY_DIR}/veyra/shaders
+    --ffmpeg ${VEYRA_FFMPEG_ROOT} --third-party ${CMAKE_CURRENT_SOURCE_DIR}/third_party_local
+    --out ${CMAKE_BINARY_DIR}/stage
+  DEPENDS CapPlayer veyra_shaders
+  VERBATIM)

@@ -1,3 +1,5 @@
+> **注意：本文描述 0.1.x 的 D3D11 渲染器（EdgeNet / FlowFuse / 内置 RIFE）。0.2.0 起画质与补帧改用 Veyra 引擎，见 [ENGINE.md](ENGINE.md)。**
+
 # 采集画面可以用哪种 DLSS / FSR？
 
 **本版选择：空间放大用 FSR 1、NIS，学习式增强可选 EdgeNet；插帧可选 FlowFuse 或本地 RIFE 4.26。它们都不是 DLSS 5。** 2026-11-30 核查了 NVIDIA/AMD 的公开文档、SDK 头文件，并用 GitHub [仓库搜索](https://github.com/search?q=DLSS5+in%3Aname%2Cdescription&type=repositories) 找到下面几个近期的图片/视频项目。核查的是接口、项目声明与许可证，不把上游展示当作 CapPlayer 实测。

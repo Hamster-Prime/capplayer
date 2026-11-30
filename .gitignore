@@ -4,3 +4,4 @@
 /dist/stage/
 __pycache__/
 *.user
+third_party_local/

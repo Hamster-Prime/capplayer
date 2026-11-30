@@ -1,53 +1,50 @@
 #pragma once
 #include <windows.h>
-#include "sr_modes.h"
+#include "veyra/engine/EnhancementSettings.h"
+#include "veyra/engine/PresentationSettings.h"
+#include "veyra/source/CaptureFormatSelection.h"
 #include <functional>
 #include <string>
 #include <vector>
 #include <utility>
 
+namespace capplayer { class Capabilities; struct FgRuntimeHints; }
+
 namespace capui {
 
-// Lightweight native Win32 shell. All methods and callbacks run on the UI thread.
+// Audio input choices besides an explicit device path.
+constexpr int kAudioAuto=-100;      // match the capture card's own audio input
+constexpr int kAudioOff=-1;         // veyra::source::kCaptureAudioDisabled
+constexpr int kAudioFromVideo=-2;   // veyra::source::kCaptureAudioFromVideoDevice
+constexpr int kAudioDevice=0;       // audioPath names a DirectShow / WASAPI input
+
+// One device profile. The picture pipeline is Veyra's EnhancementSettings, as
+// is; CapPlayer adds the capture connection and its own window preferences.
+// All methods and callbacks run on the UI thread.
 struct Options {
-    std::wstring deviceId, inputId, outputId, profile=L"默认";
-    bool showOsd=true;
-    // Keep the compact video telemetry visible even when the transient chrome
-    // (title bar and dock) is hidden.  This is opt-in; the default remains a
-    // completely unobstructed picture.
-    bool persistentInfo=false;
-    int modeIndex = -1;
-    bool superResolution = false;
-    int srQuality = sr::EdgeBalanced; // stored preference (includes non-rendering experiment)
-    bool frameGeneration = false;
-    bool rife = false; // optional local RIFE v4.26 / DirectML rather than FlowFuse
-    int targetFps = 120;
-    bool autoCrop = true;
-    bool original = false;
-    bool integerScale = false;
-    bool edgeAA = false; // optional diagonal edge smoothing in native-pixel view
-    // Keep the source fully visible by default.  "Cover" is an explicit opt-in
-    // because cropping a dark/bright edge is destructive for a capture player.
-    bool cover = false;
-    int cropLeft=0, cropTop=0, cropRight=0, cropBottom=0;
-    float brightness=0, contrast=1, gamma=1;
-    bool exclusiveAudio=false, mute=false, leveling=false, nightMode=false;
-    float volume=.45f;
-    int audioDelayMs=0;
+    std::wstring deviceId, profile=L"默认";        // deviceId: DirectShow device path
+    std::wstring formatKey;                          // CaptureFormat::key; empty = automatic
+    int audio=kAudioAuto; std::wstring audioPath;    // see kAudio*
+    unsigned colorSpace=0, colorRange=0;             // 0 auto | 1 PQ 2 HLG 3 BT.709 ; 0 auto | 1 limited 2 full
+    veyra::engine::EnhancementSettings settings;     // denoise / NR / AA / SR / FG / colour / sync
+    veyra::engine::PresentationSettings presentation;
+    unsigned lastMultiplier=2;                       // restored by the dock's 补帧 toggle
+    float volume=.45f; bool mute=false;
+    std::wstring outputId; bool forceStereo=false;   // render endpoint; empty = system default
+    bool showOsd=true, persistentInfo=false;
 };
 
 struct Status {
-    bool live=false, srActive=false, flowActive=false, flowOverloaded=false, recording=false;
-    bool rifeFallback=false; // FlowFuse is standing in for RIFE (reported, retryable)
-    int targetFps=0; // interpolation output rate actually used (capped to the display)
-    double sourceFps=0, presentFps=0, generatedFps=0, videoDelayMs=0;
-    std::wstring deviceName, mode, algorithm, message, audioMessage;
+    bool live=false, srActive=false, flowActive=false, nrActive=false, recording=false;
+    unsigned fgMultiplier=0;
+    double sourceFps=0, presentFps=0, videoDelayMs=0;
+    std::wstring deviceName, mode, algorithm, message, audioMessage, warning;
 };
 
 enum class Action {
     ToggleSuperResolution, ToggleFrameGeneration, Snapshot, ToggleRecord,
-    ToggleFullscreen, ToggleMute, OpenSettings, ShowDevices, SelectDevice,
-    ApplyOptions, Close, Refresh, Tick, ChooseFolder, RetryFrameGeneration
+    ToggleFullscreen, ToggleMute, OpenSettings, SelectDevice, SelectFormat,
+    ApplyOptions, Close, Refresh, Tick, ChooseFolder
 };
 
 class Window {
@@ -63,13 +60,14 @@ public:
     void destroy();
     HWND hwnd() const { return root_; }
     HWND videoHost() const { return video_; }
-    void setAdapterVendor(unsigned vendor);
+    void setCapabilities(const capplayer::Capabilities* caps, const capplayer::FgRuntimeHints* hints);
     void setOptions(const Options& o);
     Options options() const { return options_; }
     void setStatus(const Status& s);
     void setDevices(const std::vector<std::pair<std::wstring,std::wstring>>& devices);
-    void setModes(const std::vector<std::pair<int,std::wstring>>& modes);
-    void setAudioEndpoints(const std::vector<std::pair<std::wstring,std::wstring>>& inputs, const std::vector<std::pair<std::wstring,std::wstring>>& outputs);
+    void setFormats(const std::vector<veyra::source::CaptureFormat>& formats, const std::wstring& note);
+    void setAudioInputs(const std::vector<std::pair<std::wstring,std::wstring>>& inputs);
+    void setAudioOutputs(const std::vector<std::pair<std::wstring,std::wstring>>& outputs);
     void setAspect(double aspect); // source/display aspect used by WM_SIZING; 0 disables lock
     void presentMessage(const std::wstring& text);
     void setFullscreen(bool enabled);
@@ -83,7 +81,6 @@ private:
     Status status_{};
     Callback callback_;
     std::vector<std::pair<std::wstring,std::wstring>> devices_;
-    unsigned vendor_=0;
     bool fullscreen_=false;
     WINDOWPLACEMENT restorePlacement_{sizeof(WINDOWPLACEMENT)};
     double aspect_=0;

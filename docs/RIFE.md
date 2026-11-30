@@ -1,3 +1,5 @@
+> **注意：本文描述 0.1.x 的 D3D11 渲染器（EdgeNet / FlowFuse / 内置 RIFE）。0.2.0 起画质与补帧改用 Veyra 引擎，见 [ENGINE.md](ENGINE.md)。**
+
 # RIFE 4.26 可选离线补帧（Windows x64）
 
 RIFE 根据两张真实采集画面和目标时间相位推理出一张中间帧，不需要游戏运动矢量，也不改变采集信号。默认关闭。**RIFE 离线完整版**把固定版本的模型、ONNX Runtime、DirectML 随播放器安装到 `runtime/rife-bundled`。无需下载、导入模型或安装 Python；选这个安装包并不会开启补帧。**轻量版**不附带这些文件；只用直通、空间超分或 FlowFuse 时不必安装它们。

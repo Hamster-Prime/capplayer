@@ -1,49 +1,44 @@
-#include "audio.h"
+// CapPlayer: a Win32 capture-card player shell on the Veyra engine.
+// The picture pipeline (capture, denoise, NR, AA, SR, frame generation,
+// colour, presentation, audio sync, recording) is Veyra's EngineController;
+// this file wires the device/profile model and the window to it.
+#include "capabilities.h"
 #include "config.h"
-#include "export.h"
 #include "ui.h"
-#include "video.h"
-#include "video_win.h"
-#include <mfapi.h>
-#include <dxgi1_2.h>
+#include "veyra/engine/EngineController.h"
+#include "veyra/engine/LiveRecorder.h"
+#include "veyra/gfx/GpuSchedulingPriority.h"
+#include "veyra/source/DeckLinkCapture.h"
+#include "veyra/source/CaptureCardSource.h"
+#include "veyra/source/CaptureColorOverride.h"
+#include "veyra/sink/WasapiAudioSink.h"
+#include "veyra/ui/PlayerUiFacade.h"
 #include <shobjidl.h>
 #include <shlobj.h>
+#include <wrl/client.h>
 #include <algorithm>
+#include <optional>
+#include <chrono>
 #include <cmath>
 #include <cwchar>
 #include <cwctype>
+#include <format>
 #include <future>
-#include <mutex>
-#include <chrono>
+#include <thread>
 
 namespace app {
 using capui::Action;
 using capui::Options;
 using Devices=std::vector<std::pair<std::wstring,std::wstring>>;
+using veyra::source::CaptureCardSource;
+using veyra::source::CaptureDevice;
+using veyra::source::CaptureFormat;
 
-// D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, ...) renders on the
-// default adapter (DXGI EnumAdapters(0)), not necessarily the discrete GPU.
-unsigned rendererVendor(){
-    cap::detail::Ptr<IDXGIFactory1> factory;
-    cap::detail::Ptr<IDXGIAdapter1> adapter;
-    DXGI_ADAPTER_DESC1 desc{};
-    if(FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1),factory.ppv())) ||
-       FAILED(factory->EnumAdapters1(0,adapter.put())) || FAILED(adapter->GetDesc1(&desc)))return 0;
-    return desc.VendorId;
-}
-const wchar_t* scanLabel(cap::Scan scan){
-    switch(scan){
-        case cap::Scan::Progressive:return L" 逐行";
-        case cap::Scan::Interlaced:return L" 隔行";
-        case cap::Scan::Mixed:return L" 混合扫描";
-        default:return L""; // Many capture drivers do not report scan type.
-    }
-}
 int deviceRank(std::wstring name){
     std::transform(name.begin(),name.end(),name.begin(),::towlower);
-    for(auto s:{L"capture",L"采集",L"hdmi",L"game",L"elgato",L"avermedia",L"ezcap",L"gc55",L"cam link"})
+    for(auto s:{L"capture",L"采集",L"hdmi",L"game",L"elgato",L"avermedia",L"ezcap",L"magewell",L"cam link",L"usb video",L"blackmagic"})
         if(name.find(s)!=name.npos)return 2;
-    for(auto s:{L"webcam",L"integrated",L"front",L"face",L"内置",L"virtual",L"obs",L"windows hello"})
+    for(auto s:{L"webcam",L"integrated",L"front",L"face",L"内置",L"virtual",L"obs",L"windows hello",L"veyra"})
         if(name.find(s)!=name.npos)return -1;
     return 0;
 }
@@ -55,135 +50,276 @@ bool localDir(const std::wstring& path){
     return attr!=INVALID_FILE_ATTRIBUTES&&(attr&FILE_ATTRIBUTE_DIRECTORY);
 }
 std::wstring pickFolder(HWND owner){
-    cap::detail::Ptr<IFileOpenDialog> dlg;
-    if(FAILED(CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,IID_IFileOpenDialog,dlg.ppv())))return {};
+    Microsoft::WRL::ComPtr<IFileOpenDialog> dlg;
+    if(FAILED(CoCreateInstance(CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&dlg))))return {};
     FILEOPENDIALOGOPTIONS flags{};dlg->GetOptions(&flags);
     dlg->SetOptions(flags|FOS_PICKFOLDERS|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_DONTADDTORECENT);
     dlg->SetTitle(L"选择截图与录制的本地保存目录");
     if(FAILED(dlg->Show(owner)))return {};
-    cap::detail::Ptr<IShellItem> item;
-    if(FAILED(dlg->GetResult(item.put())))return {};
+    Microsoft::WRL::ComPtr<IShellItem> item;
+    if(FAILED(dlg->GetResult(&item)))return {};
     wchar_t* path=nullptr;if(FAILED(item->GetDisplayName(SIGDN_FILESYSPATH,&path)))return {};
     std::wstring result(path);CoTaskMemFree(path);return result;
 }
-std::wstring outputName(const std::wstring& folder,const wchar_t* ext){
-    SYSTEMTIME ts{};GetLocalTime(&ts);wchar_t name[100]{};
-    swprintf(name,100,L"CapPlayer-%04u%02u%02u-%02u%02u%02u-%03u.%ls",ts.wYear,ts.wMonth,ts.wDay,
-             ts.wHour,ts.wMinute,ts.wSecond,ts.wMilliseconds,ext);
-    return folder+L"\\"+name;
+std::wstring timestamp(){
+    SYSTEMTIME ts{};GetLocalTime(&ts);wchar_t name[64]{};
+    swprintf(name,64,L"CapPlayer-%04u%02u%02u-%02u%02u%02u-%03u",ts.wYear,ts.wMonth,ts.wDay,ts.wHour,ts.wMinute,ts.wSecond,ts.wMilliseconds);
+    return name;
 }
+// Automatic capture format: a format that follows the actual signal when the
+// driver offers one; otherwise the largest picture up to 4K at the highest
+// common progressive rate, preferring uncompressed and cheaper pixel layouts.
+const CaptureFormat* automaticFormat(const std::vector<CaptureFormat>& formats){
+    const CaptureFormat* best=nullptr;
+    auto score=[](const CaptureFormat& f){
+        const bool mjpeg=veyra::source::captureMjpegFormat(f);
+        const uint64_t pixels=uint64_t(f.width)*f.height;
+        return std::tuple(f.automatic?1:0,mjpeg?0:1,pixels<=3840ull*2160?pixels:0ull,f.interlaced?0:1,
+                          int(std::lround(f.fps*100)),-f.rank);
+    };
+    for(const auto& f:formats){
+        if(!f.supported)continue;
+        if(!best||score(f)>score(*best))best=&f;
+    }
+    return best;
+}
+struct DeviceScan { std::vector<CaptureDevice> video,audio; };
+struct FormatScan { std::wstring device; std::vector<CaptureFormat> formats; veyra::source::CaptureFormatQueryInfo info; };
+
 class Application {
     capui::Window ui;
     Config config;
     Options options;
-    capplayer::AudioEngine sound;
-    capplayer::Recorder recorder;
-    std::unique_ptr<cap::VideoPipeline> video;
-    std::vector<cap::Device> devices;
-    std::vector<capplayer::AudioEndpoint> inputs;
-    std::wstring folder=config.folder(),audioText;
-    bool closing=false, gotModes=false,shotPending=false,wasLive=false, savedSeen=false;
-    bool wasOverloaded=false, wasFallback=false;
-    double extraDelay=0;
-    ULONGLONG nextScan=0,nextRetry=0,nextAudioRetry=0;
-    std::wstring previousStatus;
-    std::mutex shotMutex;
-    cap::FramePtr shotFrame;
-    std::wstring shotPath;
-    bool shotReady=false;
-    std::future<std::wstring> pngJob;
+    capplayer::Capabilities caps;
+    capplayer::FgRuntimeHints hints;
+    std::unique_ptr<veyra::engine::EngineController> engine;
+    std::unique_ptr<veyra::ui::PlayerUiFacade> facade;
+    DeviceScan devices;
+    std::vector<CaptureFormat> formats;std::wstring formatsFor;
+    // DirectShow probes: one at a time on a detached thread (a driver can hang
+    // in enumeration; a std::async future would then block exit forever).
+    // The newest format request waits behind a running probe.
+    std::future<DeviceScan> deviceJob;
+    std::future<FormatScan> formatJob;
+    ULONGLONG probeStarted=0;
+    bool deviceScanQueued=false;
+    std::optional<std::pair<std::wstring,std::wstring>> formatQueued;
+    veyra::engine::EnhancementSettings lastApplied;bool appliedValid=false;
+    std::wstring folder=config.folder(),pendingShot,lastSaved,lastRecordingNote,openedPath,lastWarning;
+    bool closing=false,connectWhenReady=false,wasRecording=false;
+    uint64_t lastSession=0;
+    ULONGLONG nextScan=0,capsRefresh=0;
 
-    std::wstring deviceName(const std::wstring& id) const {
-        for(const auto& d:devices)if(d.id==id)return d.name;
+    std::wstring deviceName(const std::wstring& path) const {
+        for(const auto& d:devices.video)if(d.path==path)return d.name;
         return {};
     }
-    std::wstring resolve(const std::wstring& desired)const{
-        if(devices.empty())return {};
-        if(std::any_of(devices.begin(),devices.end(),[&](const auto& d){return d.id==desired;}))return desired;
-        auto best=std::max_element(devices.begin(),devices.end(),[](const auto& a,const auto& b){
+    std::wstring resolveDevice(const std::wstring& desired)const{
+        if(devices.video.empty())return {};
+        if(std::any_of(devices.video.begin(),devices.video.end(),[&](const auto& d){return d.path==desired;}))return desired;
+        auto best=std::max_element(devices.video.begin(),devices.video.end(),[](const auto& a,const auto& b){
             return deviceRank(a.name)<deviceRank(b.name);
         });
-        // Never substitute the internal webcam for a disconnected capture card.
-        if(deviceRank(best->name)<0 || (!desired.empty()&&deviceRank(best->name)==0))return {};
-        return best->id;
+        // Never substitute a webcam for a disconnected capture card.
+        if(deviceRank(best->name)<0||(!desired.empty()&&deviceRank(best->name)==0))return {};
+        return best->path;
     }
-    void enumerateAudio(){
-        inputs=sound.inputs();Devices a{{L"@off",L"关闭采集音频"}},b;
-        for(const auto& ep:inputs)a.emplace_back(ep.id,ep.name);
-        for(const auto& ep:sound.outputs())b.emplace_back(ep.id,ep.name);
-        ui.setAudioEndpoints(a,b);
+    template<class T,class F> static std::future<T> detached(F work){
+        std::packaged_task<T()> task([work=std::move(work)]{
+            HRESULT co=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+            T result=work();
+            if(SUCCEEDED(co))CoUninitialize();
+            return result;
+        });
+        auto future=task.get_future();
+        std::thread(std::move(task)).detach();
+        return future;
     }
-    void configureAudio(){
-        capplayer::AudioSettings a;a.volume=options.volume;a.mute=options.mute;a.leveling=options.leveling;
-        a.night=options.nightMode;a.manualDelayMs=options.audioDelayMs;a.videoDelayMs=extraDelay;
-        sound.configure(a);
+    bool probing()const{return deviceJob.valid()||formatJob.valid();}
+    void startDeviceScan(){
+        if(probing()){deviceScanQueued=true;return;}
+        deviceScanQueued=false;probeStarted=GetTickCount64();
+        deviceJob=detached<DeviceScan>([]{
+            DeviceScan scan{CaptureCardSource::deviceDetails(false),CaptureCardSource::deviceDetails(true)};
+            // DeckLink native entries need the native-capture mode, which this shell does not offer.
+            std::erase_if(scan.video,[](const CaptureDevice& d){return veyra::source::decklink::isPath(d.path);});
+            return scan;
+        });
     }
-    void route(){
-        sound.stop();configureAudio();nextAudioRetry=GetTickCount64()+12000;
-        std::wstring id=options.inputId;
-        if(id==L"@off"){audioText=L"采集音频已关闭";return;}
-        if(id.empty()||std::none_of(inputs.begin(),inputs.end(),[&](auto& ep){return ep.id==id;}))
-            id=sound.matchInput(options.deviceId,deviceName(options.deviceId),inputs);
-        if(id.empty()){audioText=L"未匹配到采集卡音频。请在「声音与同步」中选择端点。";return;}
-        audioText.clear();sound.start({id,options.outputId,options.exclusiveAudio},
-            [this](const int16_t* pcm,size_t n,unsigned rate,int64_t qpc){recorder.audio(pcm,n,rate,qpc);});
+    void startFormatScan(const std::wstring& device,const std::wstring& preferredKey){
+        if(device.empty())return;
+        if(probing()){formatQueued={device,preferredKey};return;}
+        formatQueued.reset();probeStarted=GetTickCount64();
+        formatJob=detached<FormatScan>([device,preferredKey]{
+            FormatScan scan;scan.device=device;
+            scan.formats=CaptureCardSource::formatsByPath(device,&scan.info,preferredKey);
+            return scan;
+        });
     }
-    void configureVideo(){
-        cap::VideoOptions v;
-        v.sr=capui::sr::backend(options.superResolution,options.srQuality);v.rife=options.rife;v.targetFps=options.frameGeneration?options.targetFps:0;
-        v.autoCrop=options.autoCrop;v.original=options.original;v.cover=options.cover;v.integerScale=options.integerScale;
-        v.edgeAA=options.edgeAA;
-        v.left=options.cropLeft;v.right=options.cropRight;v.top=options.cropTop;v.bottom=options.cropBottom;
-        v.brightness=options.brightness;v.contrast=options.contrast;v.gamma=options.gamma;
-        video->options(v);
+    void runQueuedProbe(){
+        if(probing())return;
+        if(formatQueued){auto q=*formatQueued;startFormatScan(q.first,q.second);}
+        else if(deviceScanQueued)startDeviceScan();
     }
-    void persist(){if(!options.deviceId.empty()&&!config.save(options))ui.presentMessage(L"配置未能写入当前用户注册表，下次启动不会记忆。");}
-    void cut(){
-        // Stop accepting new media before releasing the physical device.
-        recorder.stop();sound.stop();video->stop();extraDelay=0;gotModes=false;savedSeen=false;wasLive=false;audioText.clear();
-        ui.setModes({});ui.setAspect(0);
-    }
-    void open(const std::wstring& id,const std::wstring& profile){
-        cut();ui.setOptions(config.load(id,profile.empty()?config.lastProfile(id):profile));options=ui.options();
-        if(id.empty()){
-            capui::Status status;status.message=L"没有找到视频采集设备。接入后将自动重试，或按 F2 检查设备。";
-            ui.setStatus(status);return;
+    void pollJobs(){
+        using namespace std::chrono_literals;
+        if(deviceJob.valid()&&deviceJob.wait_for(0s)==std::future_status::ready){
+            auto scan=deviceJob.get();
+            const bool changed=scan.video.size()!=devices.video.size()||!std::equal(scan.video.begin(),scan.video.end(),devices.video.begin(),
+                [](const auto& a,const auto& b){return a.path==b.path;});
+            devices=std::move(scan);
+            Devices names;for(const auto& d:devices.video)names.emplace_back(d.path,d.name);ui.setDevices(names);
+            Devices inputs;for(const auto& a:devices.audio)inputs.emplace_back(a.path,a.name+(a.wasapi?L"（Windows 录音设备）":L""));
+            ui.setAudioInputs(inputs);
+            auto wanted=resolveDevice(options.deviceId.empty()?config.lastDevice():options.deviceId);
+            if(wanted!=options.deviceId)select(wanted,wanted==options.deviceId?options.profile:L"");
+            else if(!wanted.empty()&&(changed||formatsFor!=wanted)&&openedPath.empty()){connectWhenReady=true;startFormatScan(wanted,options.formatKey);}
+            else if(wanted.empty())status(L"没有找到采集卡。接入后会自动重试，或按 F2 检查设备。");
         }
-        configureVideo();video->start(id,options.modeIndex);nextRetry=GetTickCount64()+12000;enumerateAudio();route();
-        capui::Status status;status.message=L"正在打开 "+deviceName(id);ui.setStatus(status);
+        if(formatJob.valid()&&formatJob.wait_for(0s)==std::future_status::ready){
+            auto scan=formatJob.get();
+            if(scan.device!=options.deviceId){
+                // Stale answer for a device the user has left: ask again for the current one.
+                if(!options.deviceId.empty()&&formatsFor!=options.deviceId)startFormatScan(options.deviceId,options.formatKey);
+                runQueuedProbe();return;
+            }
+            formats=std::move(scan.formats);formatsFor=scan.device;
+            std::wstring note;
+            if(scan.info.partial)note=std::format(L"部分采集能力读取失败（{}，0x{:08x}），列表可能不完整。",scan.info.stage,uint32_t(scan.info.code));
+            ui.setFormats(formats,note);
+            if(connectWhenReady){connectWhenReady=false;connect();}
+        }
+        if(probing()&&GetTickCount64()-probeStarted>20000&&GetTickCount64()-probeStarted<20600)
+            ui.presentMessage(L"采集卡驱动长时间没有响应。请检查设备或重新插拔后在 F2 中刷新。");
+        runQueuedProbe();
     }
-    void scan(bool force){
-        auto list=cap::VideoPipeline::devices();
-        bool diff=list.size()!=devices.size()||!std::equal(list.begin(),list.end(),devices.begin(),[](auto& a,auto& b){return a.id==b.id;});
-        devices=std::move(list);
-        if(force||diff){
-            Devices names;for(const auto& d:devices)names.emplace_back(d.id,d.name);ui.setDevices(names);
-            auto wanted=resolve(options.deviceId.empty()?config.lastDevice():options.deviceId);
-            if(wanted!=options.deviceId||(force&&!video->stats().live))
-                open(wanted,wanted==options.deviceId?options.profile:L"");
-            else if(force)enumerateAudio();
-        } else if(!devices.empty()&&GetTickCount64()>=nextRetry){
-            // A driver can stop a stream while its symbolic link remains present.
-            // Retry failed opens, but do not interrupt a reader waiting for HDMI.
-            auto s=video->stats();
-            if(!s.live && s.status.find(L"等待")==std::wstring::npos){
-                auto id=options.deviceId,profile=options.profile;
-                open(id,profile);
+    void status(const std::wstring& text){
+        capui::Status s;s.message=text;ui.setStatus(s);
+    }
+    void select(const std::wstring& id,const std::wstring& profile){
+        disconnect();
+        options=config.load(id,profile.empty()?config.lastProfile(id):profile);
+        if(auto notes=caps.sanitize(options.settings);!notes.empty())ui.presentMessage(L"部分效果在本机不可用，已关闭："+notes);
+        ui.setOptions(options);
+        formats.clear();formatsFor.clear();ui.setFormats({},L"");
+        if(id.empty()){status(L"没有找到采集卡。接入后会自动重试，或按 F2 检查设备。");return;}
+        status(L"正在读取 "+deviceName(id)+L" 的采集格式…");
+        connectWhenReady=true;startFormatScan(id,options.formatKey);
+    }
+    void disconnect(){
+        if(!engine)return;
+        engine->stopRecording();engine->stop();openedPath.clear();
+    }
+    // Audio input for the capture path (Veyra's capture audio modes).
+    int audioMode(const CaptureDevice& video,const CaptureDevice*& audio,std::wstring& note)const{
+        audio=nullptr;
+        switch(options.audio){
+        case capui::kAudioOff:return veyra::source::kCaptureAudioDisabled;
+        case capui::kAudioFromVideo:return veyra::source::kCaptureAudioFromVideoDevice;
+        case capui::kAudioDevice:
+            for(size_t k=0;k<devices.audio.size();++k)if(devices.audio[k].path==options.audioPath){audio=&devices.audio[k];return int(k);}
+            note=L"上次选择的采集音频未连接，已关闭声音。请在 F2 → 设备与采集中重新选择。";
+            return veyra::source::kCaptureAudioDisabled;
+        default:break;
+        }
+        if(auto k=CaptureCardSource::recommendElgatoCaptureAudio(video.path,devices.video,devices.audio)){
+            if(*k>=0&&size_t(*k)<devices.audio.size()){audio=&devices.audio[size_t(*k)];return *k;}
+            return *k;
+        }
+        if(video.hasEmbeddedAudio)return veyra::source::kCaptureAudioFromVideoDevice;
+        // A single DirectShow input sharing a distinctive word with the card's name.
+        std::wstring lower=video.name;std::transform(lower.begin(),lower.end(),lower.begin(),::towlower);
+        int match=-1;
+        for(size_t k=0;k<devices.audio.size();++k){
+            const auto& a=devices.audio[k];if(a.wasapi||a.virtualSpeaker)continue;
+            std::wstring name=a.name;std::transform(name.begin(),name.end(),name.begin(),::towlower);
+            bool shared=false;size_t start=0;
+            while(start<lower.size()){
+                size_t end=lower.find_first_of(L" ()-_",start);if(end==lower.npos)end=lower.size();
+                auto word=lower.substr(start,end-start);start=end+1;
+                if(word.size()>=4&&word!=L"video"&&word!=L"capture"&&word!=L"device"&&word!=L"audio"&&name.find(word)!=name.npos)shared=true;
+            }
+            if(shared){if(match>=0){match=-2;break;}match=int(k);}
+        }
+        if(match>=0){audio=&devices.audio[size_t(match)];return match;}
+        note=L"未能自动匹配采集卡音频，请在 F2 → 设备与采集 → 采集音频中选择。";
+        return veyra::source::kCaptureAudioDisabled;
+    }
+    veyra::engine::EnhancementSettings effectiveSettings(){
+        auto s=options.settings;
+        const unsigned cap=caps.fgMaxMultiplier(s.frameGenerationBackend,hints);
+        if(s.multiplier>cap)s.multiplier=cap;
+        if(s.frameGenerationBackend==veyra::engine::FrameGenerationBackend::Dlss&&s.multiplier==5)s.multiplier=4;
+        if(auto notes=caps.sanitize(s);!notes.empty()&&notes!=lastWarning){lastWarning=notes;ui.presentMessage(L"以下效果在本机不可用，未启用："+notes);}
+        return s;
+    }
+    void configureOutput(){
+        veyra::sink::setPreferredRenderEndpoint(options.outputId);
+        veyra::sink::setForceStereoDownmix(options.forceStereo);
+        if(engine){engine->setVolume(options.volume,options.mute);engine->setCaptureAudioMonitoring(options.audio!=capui::kAudioOff);}
+    }
+    void connect(){
+        if(options.deviceId.empty()||formatsFor!=options.deviceId)return;
+        size_t index=0;const CaptureDevice* video=nullptr;
+        for(size_t k=0;k<devices.video.size();++k)if(devices.video[k].path==options.deviceId){index=k;video=&devices.video[k];}
+        if(!video){status(L"采集卡已断开。");return;}
+        const CaptureFormat* format=options.formatKey.empty()?nullptr:veyra::source::selectCaptureFormat(formats,-1,options.formatKey);
+        if(!options.formatKey.empty()&&!format)ui.presentMessage(L"此采集卡已没有上次选择的格式，已改用自动格式。");
+        if(!format||!format->supported)format=automaticFormat(formats);
+        if(!format){status(L"采集卡没有可用的视频格式。请检查驱动后在 F2 中刷新设备。");return;}
+        const CaptureDevice* audio=nullptr;std::wstring audioNote;
+        const int mode=audioMode(*video,audio,audioNote);
+        if(!audioNote.empty())ui.presentMessage(audioNote);
+        const unsigned color=veyra::source::captureColorOverride(options.colorSpace,options.colorRange);
+        auto path=CaptureCardSource::makeCapturePath(unsigned(index),*video,format->index,mode,audio,color,0,format->key);
+        if(path.empty()){status(L"无法生成采集连接参数。");return;}
+        configureOutput();
+        auto presentation=options.presentation;presentation.fullscreen=ui.fullscreen();
+        engine->requestPresentation(presentation);
+        engine->previewView({});
+        const auto settings=effectiveSettings();
+        engine->open(ui.videoHost(),path,veyra::engine::PlayerOptions::from(settings));
+        facade->setPending(settings);lastApplied=settings;appliedValid=true;
+        openedPath=path;
+        persist();
+        status(L"正在打开 "+video->name+L" · "+format->label);
+    }
+    void persist(){if(!options.deviceId.empty()&&!config.save(options))ui.presentMessage(L"配置未能保存，下次启动不会记忆。");}
+    void apply(const Options& o){
+        const bool reconnect=o.formatKey!=options.formatKey||o.audio!=options.audio||o.audioPath!=options.audioPath||
+            o.colorSpace!=options.colorSpace||o.colorRange!=options.colorRange||
+            o.settings.captureAudio!=options.settings.captureAudio||o.settings.captureBuffer!=options.settings.captureBuffer;
+        const bool presentation=o.presentation!=options.presentation;
+        options=o;persist();
+        configureOutput();
+        if(presentation&&engine){auto p=options.presentation;p.fullscreen=ui.fullscreen();engine->requestPresentation(p);}
+        if(reconnect){disconnect();connect();return;}
+        const auto settings=effectiveSettings();
+        if(facade&&(!appliedValid||settings!=lastApplied)){
+            if(facade->applySettings(settings)){lastApplied=settings;appliedValid=true;}
+            else{
+                const auto why=facade->poll().snapshot.status;
+                ui.presentMessage(L"引擎未接受这组设置"+(why.empty()?std::wstring():L"："+why));
             }
         }
-        nextScan=GetTickCount64()+3500;
     }
-    void update(const Options& o){
-        bool recapture=o.modeIndex!=options.modeIndex;
-        bool reroute=o.inputId!=options.inputId||o.outputId!=options.outputId||o.exclusiveAudio!=options.exclusiveAudio;
-        if((recapture||reroute)&&recorder.active()){
-            recorder.stop();ui.presentMessage(L"已停止录制：采集或音频端点发生变化");
+    // The engine rolls frame generation / NR back when a backend fails at run
+    // time (Veyra's fgRollback). Adopt that so the dock and the next apply
+    // reflect what actually runs instead of re-requesting the failed backend.
+    void reconcile(){
+        if(!appliedValid||facade->applying())return;
+        const auto pending=facade->pendingSettings();
+        auto& s=options.settings;bool changed=false;
+        auto adopt=[&](auto& field,const auto& value){if(field!=value){field=value;changed=true;}};
+        if(lastApplied.multiplier!=pending.multiplier||lastApplied.frameGenerationBackend!=pending.frameGenerationBackend||
+           lastApplied.vfgQuality!=pending.vfgQuality||lastApplied.nr!=pending.nr||lastApplied.nrRuntime!=pending.nrRuntime){
+            if(pending.multiplier>1)options.lastMultiplier=pending.multiplier;
+            adopt(s.multiplier,pending.multiplier);adopt(s.frameGenerationBackend,pending.frameGenerationBackend);
+            adopt(s.vfgQuality,pending.vfgQuality);adopt(s.nr,pending.nr);adopt(s.nrRuntime,pending.nrRuntime);
+            lastApplied.multiplier=pending.multiplier;lastApplied.frameGenerationBackend=pending.frameGenerationBackend;
+            lastApplied.vfgQuality=pending.vfgQuality;lastApplied.nr=pending.nr;lastApplied.nrRuntime=pending.nrRuntime;
         }
-        if(recapture)cut();
-        if(!o.frameGeneration&&!capui::sr::backend(o.superResolution,o.srQuality)&&!o.edgeAA)extraDelay=0;
-        options=o;persist();configureVideo();
-        if(recapture&&!options.deviceId.empty())video->start(options.deviceId,options.modeIndex);
-        if(reroute||recapture)route();else configureAudio();
+        if(changed){ui.setOptions(options);persist();}
     }
     bool chooseFolder(){
         auto path=pickFolder(GetLastActivePopup(ui.hwnd()));if(path.empty())return false;
@@ -192,118 +328,94 @@ class Application {
         ui.presentMessage((stored?L"保存目录：":L"保存目录（仅本次有效）：")+path);return true;
     }
     void snapshot(){
-        if(shotPending||pngJob.valid()){ui.presentMessage(L"上一张截图仍在保存");return;}
-        if(!video->stats().live){ui.presentMessage(L"收到采集画面后才能截图");return;}
+        if(!facade||!facade->last().running){ui.presentMessage(L"收到采集画面后才能截图");return;}
         if(!localDir(folder)&&!chooseFolder())return;
-        shotPath=outputName(folder,L"png");shotPending=true;
-        video->snapshot([this](cap::FramePtr frame){
-            // Keep WIC compression and filesystem I/O off of the render thread.
-            std::lock_guard<std::mutex> g(shotMutex);shotFrame=std::move(frame);shotReady=true;
-        });
-    }
-    void pollShot(){
-        if(shotPending){
-            cap::FramePtr frame;
-            {std::lock_guard<std::mutex> g(shotMutex);if(!shotReady)return;frame=std::move(shotFrame);shotReady=false;}
-            shotPending=false;
-            pngJob=std::async(std::launch::async,[f=std::move(frame),path=shotPath]{
-                auto err=capplayer::savePng(path,f);return err.empty()?L"截图已保存："+path:err;
-            });
-        }
-        if(pngJob.valid()&&pngJob.wait_for(std::chrono::milliseconds(0))==std::future_status::ready)
-            ui.presentMessage(pngJob.get());
+        pendingShot=folder+L"\\"+timestamp()+L".png";
+        engine->saveFrame(pendingShot);
     }
     void toggleRecord(){
-        if(recorder.active()){recorder.stop();tick();return;}
-        if(!video->stats().live){ui.presentMessage(L"收到采集画面后才能录制");return;}
+        if(engine->recordingSnapshot().active){engine->stopRecording();return;}
+        if(!facade||!facade->last().running){ui.presentMessage(L"收到采集画面后才能录制");return;}
         if(!localDir(folder)&&!chooseFolder())return;
-        auto v=video->stats();if(!v.live)return;
-        auto a=sound.status();auto path=outputName(folder,L"mp4");
-        recorder.start(path,v.width,v.height,std::clamp(v.sourceFps>0?v.sourceFps:60.,1.,240.),a.running?a.sampleRate:0);
-        ui.presentMessage(a.running?L"开始录制原始音视频":L"开始录制原始视频（无采集音频）");
+        veyra::engine::RecordingSettings r;r.directory=folder;r.audio=options.audio!=capui::kAudioOff;
+        std::wstring error;
+        if(!engine->requestRecording(r,error))ui.presentMessage(L"无法开始录制："+error);
+        else ui.presentMessage(L"开始录制处理后的画面与声音");
+    }
+    std::wstring algorithmText(const veyra::engine::PlayerSnapshot& s)const{
+        using namespace veyra::engine;
+        const auto& a=s.applied;std::wstring out;
+        auto add=[&](const std::wstring& x){if(!out.empty())out+=L" + ";out+=x;};
+        if(a.videoDenoiseEnabled)add(L"视频降噪");
+        if(s.nrActive)add(L"AI 降噪");
+        if(a.antiAlias.enabled){const wchar_t* m[]={L"FXAA",L"SMAA",L"MLAA",L"DLAA"};add(m[std::min<size_t>(size_t(a.antiAlias.method),3)]);}
+        if(s.srActive){
+            std::wstring name=L"超分";
+            for(const auto& c:capplayer::Capabilities::srChoices())if(c.quality==currentVideoSrQuality(a.videoSrQuality))name=c.label;
+            add(name);
+        }
+        if(s.videoHdrActive)add(L"RTX 视频 HDR");
+        if(s.fgActive){
+            std::wstring name=L"补帧";
+            for(const auto& c:capplayer::Capabilities::fgChoices())if(c.backend==a.frameGenerationBackend)name=c.label.substr(0,c.label.find(L" ·"));
+            add(name+L" "+std::to_wstring(s.previewFgMultiplier?s.previewFgMultiplier:a.multiplier)+L"X");
+        }
+        if(a.color.enabled)add(L"色彩");
+        return out;
+    }
+    std::wstring audioText(const veyra::engine::PlayerSnapshot& s)const{
+        const auto& a=s.captureAudio;
+        if(options.audio==capui::kAudioOff)return L"采集音频已关闭";
+        if(!a.available)return s.running?L"未收到采集音频":L"";
+        std::wstring t=a.running?L"正在监听采集音频":L"采集音频已连接";
+        if(a.inputSampleRate)t+=std::format(L" · {} Hz · {} 声道",a.inputSampleRate,a.inputChannels);
+        if(!a.inputBitstream.empty())t+=L" · "+a.inputBitstream+L" 已解码";
+        if(a.compensationMs>0.5)t+=std::format(L" · 画面同步补偿 {:.0f} ms",a.compensationMs);
+        return t;
     }
     void tick(){
-        pollShot();
-        auto v=video->stats();
-        if(!gotModes&&!options.deviceId.empty()){
-            auto modes=video->availableModes();if(!modes.empty()){
-                std::vector<std::pair<int,std::wstring>> entries;
-                for(const auto& m:modes){
-                    wchar_t fmt[100];swprintf(fmt,100,L"%d × %d  ·  %.2f fps  ·  %ls",m.width,m.height,m.fps,m.format.c_str());
-                    entries.emplace_back(m.index,std::wstring(fmt)+scanLabel(m.scan));
-                }
-                ui.setModes(entries);gotModes=true;
-            }
-        }
-        if(v.live&&!savedSeen){savedSeen=true;persist();}
-        if(wasLive&&!v.live&&recorder.active())recorder.stop();
-        wasLive=v.live;
-        auto a=sound.status();
-        if(v.live&&!recorder.active()&&!a.running&&options.inputId!=L"@off"&&GetTickCount64()>=nextAudioRetry){
-            enumerateAudio();route();
-        }
-        double delay=v.live?v.holdMs+v.enhancementMs:0;
-        // Millisecond steps avoid gain/delay reconfiguration for sub-ms jitter.
-        if(std::abs(delay-extraDelay)>=1||(delay==0&&extraDelay!=0)){extraDelay=delay;configureAudio();}
-        capui::Status s;s.live=v.live;s.sourceFps=v.sourceFps;s.presentFps=v.presentFps;s.generatedFps=v.generatedFps;
-        s.videoDelayMs=std::max(0.,v.frameAgeMs);s.srActive=v.srActive&&v.live;s.flowActive=v.flowActive&&v.live;
-        s.flowOverloaded=v.live&&v.flowOverloaded;s.rifeFallback=v.live&&v.rifeFallback;s.targetFps=v.targetFps;
-        s.deviceName=v.deviceName;s.recording=recorder.active();
-        s.mode=std::to_wstring(v.width)+L"×"+std::to_wstring(v.height)+scanLabel(v.inputScan);
-        if(!v.inputFormat.empty())s.mode+=L" "+v.inputFormat;
-        if(v.viewWidth>0 && v.viewHeight>0){
-            s.mode+=L" → "+std::to_wstring(v.viewWidth)+L"×"+std::to_wstring(v.viewHeight);
-            if(v.native1to1)s.mode+=L" (1:1)";
-        }
-        if(s.srActive)s.algorithm=v.runningSr==capui::sr::Nis?L"NVIDIA Image Scaling 1.0.3":v.runningSr==capui::sr::Fsr1?L"AMD FSR 1.0 · EASU + RCAS":(v.runningSr==2?L"EdgeNet 2× · 质量":L"EdgeNet 2× · 均衡");
-        else if(options.superResolution&&!s.srActive&&v.viewWidth>0&&
-           v.viewWidth<=v.cropWidth&&v.viewHeight<=v.cropHeight)s.algorithm=L"未放大，超分旁路";
-        const std::wstring hz=std::to_wstring(v.targetFps)+L" Hz";
-        if(s.flowActive){
-            if(!s.algorithm.empty())s.algorithm+=L" + ";
-            s.algorithm+=v.rifeActive?L"RIFE 4.26 / DirectML":L"FlowFuse 光流";
-            if(v.rifeFallback)s.algorithm+=v.rifeError.empty()?L"（RIFE 跟不上，已接替）":L"（RIFE 不可用，已接替）";
-        }else if(options.frameGeneration){
-            if(!s.algorithm.empty())s.algorithm+=L" · ";
-            if(v.flowOverloaded)s.algorithm+=L"补帧过载已暂停 · 点底栏「重试」";
-            else if(v.flowNoHeadroom)
-                s.algorithm+=v.displayHz>0&&v.targetFps>=v.displayHz
-                    ?L"显示器仅 "+std::to_wstring(v.displayHz)+L" Hz，不高于信号帧率，无需补帧"
-                    :L"信号帧率已达目标 "+hz+L"，无需补帧";
-            else if(options.rife&&!v.rifeFallback&&v.rifeError.empty())s.algorithm+=L"RIFE 准备中 / 等待运动画面";
-            else s.algorithm+=L"补帧就绪，等待运动画面";
-        }
-        if(s.algorithm.empty())s.algorithm=L"无超分 / 无补帧";
-        if(v.edgeAAActive)s.algorithm+=L" · 斜边平滑";
-        s.message=v.status.empty()?L"未找到可用信号。插入采集卡，或按 F2 选择设备。":v.status;
-        if(v.live && options.frameGeneration && options.rife && !v.rifeError.empty())
-            s.message=(v.rifeFallback?L"RIFE 加载失败，已改用 FlowFuse 补帧。详情：":L"RIFE 补帧失败，请检查离线组件或显卡。详情：")+v.rifeError;
-        s.audioMessage=audioText.empty()?a.message:audioText;
-        if(a.running)s.audioMessage+=L" · 监听补偿 "+std::to_wstring(a.delayMs)+L" ms";
-        if(v.displayAspect>0)ui.setAspect(v.displayAspect);
-        ui.setStatus(s);
-        if(v.live&&s.message!=previousStatus&&s.message.find(L"失败")!=std::wstring::npos)
-            ui.presentMessage(s.message);
-        previousStatus=s.message;
-        auto note=recorder.takeNotice();if(!note.empty())ui.presentMessage(note);
-        // Announce each interpolation fallback once, with the way out.
-        if(s.flowOverloaded&&!wasOverloaded)
-            ui.presentMessage(L"补帧过载已暂停：显卡合成一帧超过一个真实帧周期。点底栏「重试」可再次开启。");
-        else if(s.rifeFallback&&!wasFallback&&v.rifeError.empty())
-            ui.presentMessage(L"RIFE 推理跟不上实时帧率，已自动改用 FlowFuse 继续补帧。");
-        wasOverloaded=s.flowOverloaded;wasFallback=s.rifeFallback;
-        if(!v.live&&GetTickCount64()>=nextScan)scan(false);
+        pollJobs();
+        const auto now=GetTickCount64();
+        if(now>=capsRefresh){capsRefresh=now+15000;caps.refresh();}
+        if(!facade)return;
+        const auto frame=facade->poll();
+        const auto& s=frame.snapshot;
+        reconcile();
+        hints={s.fgCapabilityKnown,s.fgMultiFrameMax,s.xessMaxInterpolatedFrames,s.xessIntelNative,s.applied.frameGenerationBackend};
+        const auto rec=engine->recordingSnapshot();
+        capui::Status st;
+        st.live=s.running&&s.capture&&!s.failed&&s.frames>0;
+        st.srActive=s.srActive;st.flowActive=s.fgActive;st.nrActive=s.nrActive;st.recording=rec.active;
+        st.fgMultiplier=s.fgActive?(s.previewFgMultiplier?s.previewFgMultiplier:s.applied.multiplier):0;
+        st.sourceFps=s.captureFps;st.presentFps=s.submissionFps.value_or(s.fps);st.videoDelayMs=s.captureAgeMs;
+        st.mode=s.sourceWidth?std::format(L"{} × {}",s.sourceWidth,s.sourceHeight):L"";
+        if(s.nominalSourceFps>0)st.mode+=std::format(L" @ {:.2f}",s.nominalSourceFps);
+        if(!s.sourceHdrLabel.empty())st.mode+=L" · "+s.sourceHdrLabel;
+        st.algorithm=algorithmText(s);st.warning=s.backendWarning;
+        st.message=s.status.empty()?L"正在连接采集卡…":s.status;
+        st.audioMessage=audioText(s);st.deviceName=deviceName(options.deviceId);
+        ui.setStatus(st);
+        if(s.sourceDisplayAspect>0)ui.setAspect(s.sourceDisplayAspect);
+        else if(s.sourceWidth&&s.sourceHeight)ui.setAspect(double(s.sourceWidth)/s.sourceHeight);
+        if(!s.savedFramePath.empty()&&s.savedFramePath!=lastSaved){lastSaved=s.savedFramePath;ui.presentMessage(L"截图已保存："+lastSaved);}
+        if(wasRecording&&!rec.active)ui.presentMessage(rec.failed?L"录制失败："+rec.error:L"录制已保存："+rec.path);
+        else if(!rec.note.empty()&&rec.note!=lastRecordingNote)ui.presentMessage(rec.note);
+        lastRecordingNote=rec.note;wasRecording=rec.active;
+        if(!s.backendWarning.empty()&&s.backendWarning!=lastWarning){lastWarning=s.backendWarning;ui.presentMessage(s.backendWarning);}
+        // Rescan for a newly attached card while nothing plays.
+        if(!s.running&&s.transport!=veyra::engine::TransportState::Opening&&!probing()&&now>=nextScan){nextScan=now+5000;startDeviceScan();}
     }
     void action(Action act,const Options& requested){
-        if(closing||!video)return;
-        // requested aliases the UI state, which setOptions() may replace.
-        const Options o=requested;
+        if(closing||!engine)return;
+        const Options o=requested; // requested aliases the UI state
         switch(act){
             case Action::ApplyOptions:case Action::ToggleSuperResolution:case Action::ToggleFrameGeneration:
-            case Action::ToggleMute:update(o);break;
-            case Action::RetryFrameGeneration:if(options.frameGeneration)video->retryFrameGeneration();break;
-            case Action::SelectDevice:{auto id=resolve(o.deviceId);open(id,id==options.deviceId?o.profile:L"");break;}
-            case Action::Refresh:scan(true);break;
+            case Action::ToggleMute:apply(o);break;
+            case Action::ToggleFullscreen:{auto p=options.presentation;p.fullscreen=ui.fullscreen();engine->requestPresentation(p);break;}
+            case Action::SelectDevice:select(resolveDevice(o.deviceId),o.deviceId==options.deviceId?o.profile:L"");break;
+            case Action::Refresh:caps.refresh();ui.setCapabilities(&caps,&hints);formatsFor.clear();
+                if(!options.deviceId.empty()){connectWhenReady=!engine->snapshot().running;startFormatScan(options.deviceId,options.formatKey);}
+                startDeviceScan();break;
             case Action::Tick:tick();break;
             case Action::ChooseFolder:chooseFolder();break;
             case Action::Snapshot:snapshot();break;
@@ -314,44 +426,40 @@ class Application {
     }
     void shutdown(){
         if(closing)return;
-        closing=true;sound.stop();if(video)video->stop();recorder.stop();pollShot();
-        if(pngJob.valid())pngJob.wait();
+        closing=true;
+        if(engine){engine->stopRecording();engine->stop();}
     }
 public:
-    ~Application(){shutdown();}
+    ~Application(){shutdown();facade.reset();engine.reset();}
     int run(HINSTANCE instance){
         ui.setCallback([this](Action a,const Options& o){
             try{action(a,o);}catch(...){ui.presentMessage(L"操作失败：系统资源或设备不可用。");}
         });
         if(!ui.create(instance,L"CapPlayer · 采集卡播放器"))return 2;
-        ui.setAdapterVendor(rendererVendor());
-        video=std::make_unique<cap::VideoPipeline>(ui.videoHost());
-        video->onRaw([this](cap::FramePtr f){recorder.video(std::move(f));});
-        scan(true);int exitCode=ui.run();shutdown();return exitCode;
+        caps.refresh();capsRefresh=GetTickCount64()+15000;
+        ui.setCapabilities(&caps,&hints);
+        Devices outputs;
+        for(const auto& e:veyra::sink::enumerateRenderEndpoints())outputs.emplace_back(e.id,e.name+(e.isDefault?L"（默认）":L""));
+        ui.setAudioOutputs(outputs);
+        // Veyra's default: realtime GPU scheduling priority for the presenter's device.
+        veyra::gfx::requestGpuPriority(veyra::gfx::GpuPriority::Realtime);
+        engine=std::make_unique<veyra::engine::EngineController>();
+        facade=std::make_unique<veyra::ui::PlayerUiFacade>(*engine,config.dataDirectory());
+        status(L"正在查找采集卡…");
+        startDeviceScan();
+        int exitCode=ui.run();shutdown();return exitCode;
     }
 };
 }
 int WINAPI wWinMain(HINSTANCE h,HINSTANCE,PWSTR,int){
-    // A system-DPI-aware window gets bitmap-scaled when moved to a monitor
-    // with a different DPI: a nominal 1080p swap chain no longer maps 1:1.
-    // Select the context before creating ANY window, including COM/MF HWNDs.
+    // Per-monitor DPI before creating ANY window, so the swap chain maps 1:1.
     auto setDpi=reinterpret_cast<decltype(&SetProcessDpiAwarenessContext)>(
         GetProcAddress(GetModuleHandleW(L"user32.dll"),"SetProcessDpiAwarenessContext"));
-    if(!setDpi || (!setDpi(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) &&
-                   !setDpi(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE))){
-        // Per-monitor v1 on earlier Windows 10 builds.
-        HMODULE shcore=LoadLibraryExW(L"shcore.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
-        using SetAwareness=HRESULT(WINAPI*)(int);
-        auto setV1=shcore?reinterpret_cast<SetAwareness>(GetProcAddress(shcore,"SetProcessDpiAwareness")):nullptr;
-        if(!setV1 || FAILED(setV1(2 /* PROCESS_PER_MONITOR_DPI_AWARE */)))SetProcessDPIAware();
-        if(shcore)FreeLibrary(shcore);
-    }
+    if(!setDpi||!setDpi(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))SetProcessDPIAware();
     HRESULT co=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE);
     if(FAILED(co))return 2;
-    HRESULT mf=MFStartup(MF_VERSION,MFSTARTUP_FULL);
-    if(FAILED(mf)){MessageBoxW(nullptr,L"Media Foundation 无法启动。Windows N 版本需安装媒体功能包。",L"CapPlayer",MB_OK|MB_ICONERROR);CoUninitialize();return 3;}
     int exitCode=1;
     try{app::Application player;exitCode=player.run(h);}
     catch(...){MessageBoxW(nullptr,L"无法初始化播放器。",L"CapPlayer",MB_OK|MB_ICONERROR);}
-    MFShutdown();CoUninitialize();return exitCode;
+    CoUninitialize();return exitCode;
 }

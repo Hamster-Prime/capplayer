@@ -1,6 +1,7 @@
 #include "config.h"
+#include "veyra/engine/PresetStore.h"
+#include <shlobj.h>
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cwchar>
@@ -14,6 +15,7 @@ struct Key {
         else RegOpenKeyExW(HKEY_CURRENT_USER,path.c_str(),0,KEY_QUERY_VALUE,&k);
     }
     ~Key(){if(k)RegCloseKey(k);}
+    Key(const Key&)=delete;
     std::wstring str(const wchar_t* field)const{
         DWORD type=0,size=0;
         if(!k||RegQueryValueExW(k,field,nullptr,&type,nullptr,&size)!=ERROR_SUCCESS||
@@ -31,7 +33,7 @@ struct Key {
         return k&&RegSetValueExW(k,field,0,REG_SZ,(const BYTE*)s.c_str(),DWORD((s.size()+1)*sizeof(wchar_t)))==ERROR_SUCCESS;
     }
     bool put(const wchar_t* field,int value){
-        DWORD n=value;return k&&RegSetValueExW(k,field,0,REG_DWORD,(const BYTE*)&n,sizeof(n))==ERROR_SUCCESS;
+        DWORD n=DWORD(value);return k&&RegSetValueExW(k,field,0,REG_DWORD,(const BYTE*)&n,sizeof(n))==ERROR_SUCCESS;
     }
 };
 std::wstring hash(const std::wstring& s){
@@ -41,6 +43,17 @@ std::wstring hash(const std::wstring& s){
 }
 std::wstring deviceKey(const std::wstring& root,const std::wstring& id){return root+L"\\Devices\\"+hash(id);}
 std::wstring profileName(std::wstring name){if(name.empty())return L"默认";name.resize(std::min<size_t>(name.size(),64));return name;}
+std::filesystem::path defaultData(){
+    PWSTR local=nullptr;std::filesystem::path out;
+    if(SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData,0,nullptr,&local)))out=std::filesystem::path(local)/L"CapPlayer";
+    CoTaskMemFree(local);
+    return out;
+}
+constexpr wchar_t kPresetName[]=L"CapPlayer";
+}
+Config::Config(std::wstring root,std::filesystem::path data):root_(std::move(root)),data_(data.empty()?defaultData():std::move(data)){}
+std::filesystem::path Config::presetFile(const std::wstring& id,const std::wstring& profile) const{
+    return data_/L"profiles"/(hash(id)+L"-"+hash(profileName(profile))+L".presets");
 }
 std::wstring Config::lastDevice()const{return Key(root_).str(L"LastDevice");}
 std::wstring Config::lastProfile(const std::wstring& id)const{
@@ -48,31 +61,51 @@ std::wstring Config::lastProfile(const std::wstring& id)const{
 }
 std::wstring Config::folder()const{return Key(root_).str(L"ExportFolder");}
 bool Config::folder(const std::wstring& path)const{return Key(root_,true).put(L"ExportFolder",path);}
+
 capui::Options Config::load(const std::wstring& id,std::wstring name)const{
     capui::Options o;o.deviceId=id;o.profile=profileName(std::move(name));
+    // New profiles start with every effect off (Veyra defaults).
+    if(id.empty())return o;
     Key k(deviceKey(root_,id)+L"\\"+hash(o.profile));
     if(k.str(L"Device")!=id||k.str(L"Name")!=o.profile)return o;
-#define B(f) o.f=k.number(L## #f,o.f,0,1)!=0
-#define N(f,lo,hi) o.f=k.number(L## #f,o.f,lo,hi)
-#define F(f,lo,hi) o.f=k.number(L## #f,int(std::lround(o.f*1000)),lo,hi)/1000.f
-    B(showOsd);B(persistentInfo);B(edgeAA);B(superResolution);B(frameGeneration);B(rife);B(autoCrop);B(original);B(integerScale);
-    // 0.1.0 stored this field as "cover" while its default was true.  That
-    // could trim source content when the viewport had a different aspect.
-    // Never read that ambiguous legacy value: absence of
-    // the new opt-in key intentionally means false.
-    o.cover=k.number(L"AllowCoverCrop",0,0,1)!=0;
-    B(exclusiveAudio);B(mute);B(leveling);B(nightMode);
-    N(modeIndex,-1,2047);N(srQuality,1,capui::sr::Nis);N(targetFps,60,240);
-    // The never-rendering DLSS experiment was removed; such a profile simply
-    // has super resolution off (the UI then offers the vendor's default).
-    if(o.srQuality==capui::sr::RetiredExperiment){o.superResolution=false;o.srQuality=capui::sr::EdgeBalanced;}
-    if(o.targetFps!=60&&o.targetFps!=120&&o.targetFps!=144&&o.targetFps!=240)o.targetFps=120;
-    N(cropLeft,-8192,8192);N(cropRight,-8192,8192);N(cropTop,-8192,8192);N(cropBottom,-8192,8192);
-    N(audioDelayMs,-500,500);F(volume,0,1000);F(brightness,-500,500);F(contrast,500,2000);F(gamma,500,2000);
-    o.inputId=k.str(L"inputId");o.outputId=k.str(L"outputId");
-#undef B
-#undef N
-#undef F
+    o.formatKey=k.str(L"FormatKey");
+    o.audio=k.number(L"Audio",capui::kAudioAuto,-100,0);o.audioPath=k.str(L"AudioPath");
+    o.colorSpace=unsigned(k.number(L"ColorSpace",0,0,3));o.colorRange=unsigned(k.number(L"ColorRange",0,0,2));
+    o.lastMultiplier=unsigned(k.number(L"LastMultiplier",2,2,8));
+    o.volume=k.number(L"Volume",45,0,100)/100.f;o.mute=k.number(L"Mute",0,0,1)!=0;
+    o.outputId=k.str(L"OutputId");o.forceStereo=k.number(L"ForceStereo",0,0,1)!=0;
+    o.showOsd=k.number(L"ShowOsd",1,0,1)!=0;o.persistentInfo=k.number(L"PersistentInfo",0,0,1)!=0;
+    auto& p=o.presentation;
+    p.display=veyra::engine::DisplaySync(k.number(L"DisplaySync",int(p.display),0,2));
+    p.outputRate=veyra::engine::OutputRateMode(k.number(L"OutputRate",int(p.outputRate),0,2));
+    p.customFps=k.number(L"CustomFpsMilli",60000,1000,1000000)/1000.0;
+    p.enabled=k.number(L"LowQueue",0,0,1)!=0;
+    p.nvidiaLowLatency=veyra::engine::savedNvidiaLowLatency(k.number(L"LowLatency",0,0,2));
+    p.variableRefresh=k.number(L"VariableRefresh",0,0,1)!=0;
+    // Full picture settings through Veyra's codec; a missing or unreadable file keeps defaults.
+    veyra::engine::PresetStore store(presetFile(id,o.profile));
+    if(store.load())
+        for(const auto& e:store.entries())if(e.name==kPresetName&&e.settings.validate().empty()){o.settings=e.settings;break;}
+    // Fields Veyra keeps outside its preset codec (shell preferences / effect chain).
+    auto& s=o.settings;
+    auto milli=[&](const wchar_t* f,float v,int lo,int hi){return k.number(f,int(std::lround(v*1000)),lo,hi)/1000.f;};
+    s.videoDenoiseEnabled=k.number(L"Denoise",0,0,1)!=0;
+    s.videoDenoise.luma=milli(L"DenoiseLuma",s.videoDenoise.luma,0,1000);
+    s.videoDenoise.chroma=milli(L"DenoiseChroma",s.videoDenoise.chroma,0,1000);
+    auto& aa=s.antiAlias;
+    aa.enabled=k.number(L"AaEnabled",0,0,1)!=0;
+    aa.method=veyra::engine::AntiAliasMethod(k.number(L"AaMethod",int(aa.method),0,3));
+    aa.quality=uint8_t(std::min<unsigned>(k.number(L"AaQuality",aa.quality,0,3),veyra::engine::antiAliasQualityCount(aa.method)-1));
+    aa.mlaaThreshold=milli(L"AaMlaaThreshold",aa.mlaaThreshold,20,300);
+    aa.mlaaStrength=milli(L"AaMlaaStrength",aa.mlaaStrength,0,1000);
+    aa.temporal=aa.method==veyra::engine::AntiAliasMethod::Smaa?veyra::engine::AntiAliasTemporal(k.number(L"AaTemporal",0,0,2)):veyra::engine::AntiAliasTemporal::Off;
+    s.fgAdaptive=k.number(L"FgAdaptive",s.fgAdaptive,0,1)!=0;
+    s.pacingRepair=k.number(L"PacingRepair",s.pacingRepair,0,1)!=0;
+    s.fgMotionRefine=k.number(L"FgMotionRefine",s.fgMotionRefine,0,1)!=0;
+    s.hudLock=k.number(L"HudLock",s.hudLock,0,1)!=0;
+    s.dlssgLite=k.number(L"DlssgLite",s.dlssgLite,0,1)!=0;
+    s.vfgAutoRegulate=k.number(L"VfgAutoRegulate",s.vfgAutoRegulate,0,1)!=0;
+    s.fgStrictAdmission=k.number(L"FgStrictAdmission",s.fgStrictAdmission,0,1)!=0;
     return o;
 }
 bool Config::save(const capui::Options& o)const{
@@ -80,16 +113,33 @@ bool Config::save(const capui::Options& o)const{
     auto d=deviceKey(root_,o.deviceId),n=profileName(o.profile);
     Key k(d+L"\\"+hash(n),true);
     bool ok=k.put(L"Device",o.deviceId)&&k.put(L"Name",n);
-#define P(f) ok=k.put(L## #f,o.f)&&ok
-#define F(f) ok=k.put(L## #f,int(std::lround(o.f*1000)))&&ok
-    P(modeIndex);P(superResolution);P(srQuality);P(frameGeneration);P(rife);P(targetFps);P(showOsd);
-    P(autoCrop);P(original);P(integerScale);P(edgeAA);P(persistentInfo);ok=k.put(L"AllowCoverCrop",o.cover?1:0)&&ok;
-    P(cropLeft);P(cropRight);P(cropTop);P(cropBottom);
-    F(brightness);F(contrast);F(gamma);P(inputId);P(outputId);P(exclusiveAudio);P(mute);
-    P(leveling);P(nightMode);F(volume);P(audioDelayMs);
-#undef P
-#undef F
+    ok=k.put(L"FormatKey",o.formatKey)&&ok;ok=k.put(L"Audio",o.audio)&&ok;ok=k.put(L"AudioPath",o.audioPath)&&ok;
+    ok=k.put(L"ColorSpace",int(o.colorSpace))&&ok;ok=k.put(L"ColorRange",int(o.colorRange))&&ok;
+    ok=k.put(L"LastMultiplier",int(o.lastMultiplier))&&ok;
+    ok=k.put(L"Volume",int(std::lround(o.volume*100)))&&ok;ok=k.put(L"Mute",o.mute?1:0)&&ok;
+    ok=k.put(L"OutputId",o.outputId)&&ok;ok=k.put(L"ForceStereo",o.forceStereo?1:0)&&ok;
+    ok=k.put(L"ShowOsd",o.showOsd?1:0)&&ok;ok=k.put(L"PersistentInfo",o.persistentInfo?1:0)&&ok;
+    const auto& p=o.presentation;
+    ok=k.put(L"DisplaySync",int(p.display))&&ok;ok=k.put(L"OutputRate",int(p.outputRate))&&ok;
+    ok=k.put(L"CustomFpsMilli",int(std::lround(p.customFps*1000)))&&ok;ok=k.put(L"LowQueue",p.enabled?1:0)&&ok;ok=k.put(L"LowLatency",int(p.nvidiaLowLatency))&&ok;
+    ok=k.put(L"VariableRefresh",p.variableRefresh?1:0)&&ok;
+    const auto& s=o.settings;
+    auto milli=[](float v){return int(std::lround(v*1000));};
+    ok=k.put(L"Denoise",s.videoDenoiseEnabled?1:0)&&ok;
+    ok=k.put(L"DenoiseLuma",milli(s.videoDenoise.luma))&&ok;ok=k.put(L"DenoiseChroma",milli(s.videoDenoise.chroma))&&ok;
+    ok=k.put(L"AaEnabled",s.antiAlias.enabled?1:0)&&ok;ok=k.put(L"AaMethod",int(s.antiAlias.method))&&ok;
+    ok=k.put(L"AaQuality",int(s.antiAlias.quality))&&ok;ok=k.put(L"AaMlaaThreshold",milli(s.antiAlias.mlaaThreshold))&&ok;
+    ok=k.put(L"AaMlaaStrength",milli(s.antiAlias.mlaaStrength))&&ok;ok=k.put(L"AaTemporal",int(s.antiAlias.temporal))&&ok;
+    ok=k.put(L"FgAdaptive",s.fgAdaptive?1:0)&&ok;ok=k.put(L"PacingRepair",s.pacingRepair?1:0)&&ok;
+    ok=k.put(L"FgMotionRefine",s.fgMotionRefine?1:0)&&ok;ok=k.put(L"HudLock",s.hudLock?1:0)&&ok;
+    ok=k.put(L"DlssgLite",s.dlssgLite?1:0)&&ok;ok=k.put(L"VfgAutoRegulate",s.vfgAutoRegulate?1:0)&&ok;
+    ok=k.put(L"FgStrictAdmission",s.fgStrictAdmission?1:0)&&ok;
+    // The device/profile pointers are written even if the preset file cannot be.
     Key dk(d,true);
-    return ok&&dk.put(L"Id",o.deviceId)&&dk.put(L"LastProfile",n)&&Key(root_,true).put(L"LastDevice",o.deviceId);
+    ok=dk.put(L"Id",o.deviceId)&&dk.put(L"LastProfile",n)&&Key(root_,true).put(L"LastDevice",o.deviceId)&&ok;
+    std::error_code ec;std::filesystem::create_directories(presetFile(o.deviceId,n).parent_path(),ec);
+    veyra::engine::PresetStore store(presetFile(o.deviceId,n));
+    store.load();
+    return store.put(kPresetName,o.settings,true)&&ok;
 }
 }
