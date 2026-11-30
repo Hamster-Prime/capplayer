@@ -38,6 +38,8 @@ struct Options {
 
 struct Status {
     bool live=false, srActive=false, flowActive=false, flowOverloaded=false, recording=false;
+    bool rifeFallback=false; // FlowFuse is standing in for RIFE (reported, retryable)
+    int targetFps=0; // interpolation output rate actually used (capped to the display)
     double sourceFps=0, presentFps=0, generatedFps=0, videoDelayMs=0;
     std::wstring deviceName, mode, algorithm, message, audioMessage;
 };
@@ -45,7 +47,7 @@ struct Status {
 enum class Action {
     ToggleSuperResolution, ToggleFrameGeneration, Snapshot, ToggleRecord,
     ToggleFullscreen, ToggleMute, OpenSettings, ShowDevices, SelectDevice,
-    ApplyOptions, Close, Refresh, Tick, ChooseFolder
+    ApplyOptions, Close, Refresh, Tick, ChooseFolder, RetryFrameGeneration
 };
 
 class Window {

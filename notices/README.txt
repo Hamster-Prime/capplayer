@@ -1,4 +1,4 @@
-CapPlayer 0.1.3 — binary build notices
+CapPlayer 0.1.4 — binary build notices
 The MinGW distribution statically links the GCC C++/exception runtime and the
 MinGW-w64 CRT/winpthreads. The GCC Runtime Library Exception 3.1 is described
 in GCC.txt (GPL text in GPL-3.txt). MinGW-w64.txt includes the relevant upstream

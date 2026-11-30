@@ -21,7 +21,7 @@ int main(){
     CHECK(!o.superResolution&&!o.frameGeneration&&!o.rife&&!o.cover&&!o.persistentInfo&&!o.edgeAA&&o.profile==L"主机 / Switch");
     o.volume=.725f;o.modeIndex=5;o.nightMode=true;o.mute=true;o.inputId=L"端点|1";o.outputId=L"2";
     o.cropLeft=-7;o.gamma=.85f;o.superResolution=true;o.frameGeneration=true;o.targetFps=144;o.rife=true;
-    o.edgeAA=true;o.persistentInfo=true;o.srQuality=capui::sr::Dlss5Experiment;
+    o.edgeAA=true;o.persistentInfo=true;o.srQuality=capui::sr::RetiredExperiment; // profile saved by <=0.1.3
     CHECK(configs.save(o));
     auto profilePath=firstChild(firstChild(temp.key+L"\\Devices"));CHECK(!profilePath.empty());
     // Reproduce an actual 0.1.0 profile: it wrote cover=1 even for users who
@@ -34,9 +34,10 @@ int main(){
     auto tv=configs.load(card,L"电视盒子");CHECK(!tv.superResolution&&!tv.nightMode&&tv.modeIndex==-1);
     CHECK(configs.save(tv));CHECK(configs.lastProfile(card)==tv.profile&&configs.lastDevice()==card);
     auto check=configs.load(card,o.profile);
-    CHECK(check.frameGeneration&&check.rife&&!tv.rife&&check.superResolution&&check.targetFps==144&&check.cropLeft==-7&&check.mute);
+    CHECK(check.frameGeneration&&check.rife&&!tv.rife&&check.targetFps==144&&check.cropLeft==-7&&check.mute);
     CHECK(check.nightMode&&check.modeIndex==5&&check.inputId==o.inputId&&check.outputId==o.outputId);
-    CHECK(check.srQuality==capui::sr::Dlss5Experiment&&capui::sr::backend(check.superResolution,check.srQuality)==0);
+    // A legacy DLSS-experiment profile loads with super resolution off and never maps to a GPU pass.
+    CHECK(!check.superResolution&&check.srQuality!=capui::sr::RetiredExperiment&&capui::sr::backend(check.superResolution,check.srQuality)==0);
     CHECK(check.edgeAA&&check.persistentInfo&&!tv.edgeAA&&!tv.persistentInfo);
     CHECK(fabs(check.gamma-.85)<.001&&fabs(check.volume-.725)<.001);
     check.srQuality=capui::sr::Nis;CHECK(configs.save(check));

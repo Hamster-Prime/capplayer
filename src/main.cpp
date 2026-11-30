@@ -83,6 +83,7 @@ class Application {
     std::vector<capplayer::AudioEndpoint> inputs;
     std::wstring folder=config.folder(),audioText;
     bool closing=false, gotModes=false,shotPending=false,wasLive=false, savedSeen=false;
+    bool wasOverloaded=false, wasFallback=false;
     double extraDelay=0;
     ULONGLONG nextScan=0,nextRetry=0,nextAudioRetry=0;
     std::wstring previousStatus;
@@ -246,7 +247,7 @@ class Application {
         if(std::abs(delay-extraDelay)>=1||(delay==0&&extraDelay!=0)){extraDelay=delay;configureAudio();}
         capui::Status s;s.live=v.live;s.sourceFps=v.sourceFps;s.presentFps=v.presentFps;s.generatedFps=v.generatedFps;
         s.videoDelayMs=std::max(0.,v.frameAgeMs);s.srActive=v.srActive&&v.live;s.flowActive=v.flowActive&&v.live;
-        s.flowOverloaded=v.live&&v.flowOverloaded;
+        s.flowOverloaded=v.live&&v.flowOverloaded;s.rifeFallback=v.live&&v.rifeFallback;s.targetFps=v.targetFps;
         s.deviceName=v.deviceName;s.recording=recorder.active();
         s.mode=std::to_wstring(v.width)+L"×"+std::to_wstring(v.height)+scanLabel(v.inputScan);
         if(!v.inputFormat.empty())s.mode+=L" "+v.inputFormat;
@@ -255,21 +256,28 @@ class Application {
             if(v.native1to1)s.mode+=L" (1:1)";
         }
         if(s.srActive)s.algorithm=v.runningSr==capui::sr::Nis?L"NVIDIA Image Scaling 1.0.3":v.runningSr==capui::sr::Fsr1?L"AMD FSR 1.0 · EASU + RCAS":(v.runningSr==2?L"EdgeNet 2× · 质量":L"EdgeNet 2× · 均衡");
-        if(options.superResolution&&options.srQuality==capui::sr::Dlss5Experiment&&!s.srActive)
-            s.algorithm=L"DLSS 5 实验 · 未接入，超分关闭";
         else if(options.superResolution&&!s.srActive&&v.viewWidth>0&&
            v.viewWidth<=v.cropWidth&&v.viewHeight<=v.cropHeight)s.algorithm=L"未放大，超分旁路";
-        if(s.flowActive){if(!s.algorithm.empty())s.algorithm+=L" + ";s.algorithm+=v.rifeActive?L"RIFE 4.26 / DirectML":L"块匹配光流 / FlowFuse";}
-        else if(options.frameGeneration){
+        const std::wstring hz=std::to_wstring(v.targetFps)+L" Hz";
+        if(s.flowActive){
+            if(!s.algorithm.empty())s.algorithm+=L" + ";
+            s.algorithm+=v.rifeActive?L"RIFE 4.26 / DirectML":L"FlowFuse 光流";
+            if(v.rifeFallback)s.algorithm+=v.rifeError.empty()?L"（RIFE 跟不上，已接替）":L"（RIFE 不可用，已接替）";
+        }else if(options.frameGeneration){
             if(!s.algorithm.empty())s.algorithm+=L" · ";
-            if(options.rife && !v.rifeError.empty())s.algorithm+=L"RIFE 不可用 · 补帧关闭";
-            else s.algorithm+=v.flowOverloaded?L"补帧过载，已停用（可重新开启）":L"补帧待帧对";
+            if(v.flowOverloaded)s.algorithm+=L"补帧过载已暂停 · 点底栏「重试」";
+            else if(v.flowNoHeadroom)
+                s.algorithm+=v.displayHz>0&&v.targetFps>=v.displayHz
+                    ?L"显示器仅 "+std::to_wstring(v.displayHz)+L" Hz，不高于信号帧率，无需补帧"
+                    :L"信号帧率已达目标 "+hz+L"，无需补帧";
+            else if(options.rife&&!v.rifeFallback&&v.rifeError.empty())s.algorithm+=L"RIFE 准备中 / 等待运动画面";
+            else s.algorithm+=L"补帧就绪，等待运动画面";
         }
         if(s.algorithm.empty())s.algorithm=L"无超分 / 无补帧";
         if(v.edgeAAActive)s.algorithm+=L" · 斜边平滑";
         s.message=v.status.empty()?L"未找到可用信号。插入采集卡，或按 F2 选择设备。":v.status;
         if(v.live && options.frameGeneration && options.rife && !v.rifeError.empty())
-            s.message=L"RIFE 补帧失败，请检查离线组件或显卡。详情："+v.rifeError;
+            s.message=(v.rifeFallback?L"RIFE 加载失败，已改用 FlowFuse 补帧。详情：":L"RIFE 补帧失败，请检查离线组件或显卡。详情：")+v.rifeError;
         s.audioMessage=audioText.empty()?a.message:audioText;
         if(a.running)s.audioMessage+=L" · 监听补偿 "+std::to_wstring(a.delayMs)+L" ms";
         if(v.displayAspect>0)ui.setAspect(v.displayAspect);
@@ -278,6 +286,12 @@ class Application {
             ui.presentMessage(s.message);
         previousStatus=s.message;
         auto note=recorder.takeNotice();if(!note.empty())ui.presentMessage(note);
+        // Announce each interpolation fallback once, with the way out.
+        if(s.flowOverloaded&&!wasOverloaded)
+            ui.presentMessage(L"补帧过载已暂停：显卡合成一帧超过一个真实帧周期。点底栏「重试」可再次开启。");
+        else if(s.rifeFallback&&!wasFallback&&v.rifeError.empty())
+            ui.presentMessage(L"RIFE 推理跟不上实时帧率，已自动改用 FlowFuse 继续补帧。");
+        wasOverloaded=s.flowOverloaded;wasFallback=s.rifeFallback;
         if(!v.live&&GetTickCount64()>=nextScan)scan(false);
     }
     void action(Action act,const Options& requested){
@@ -287,6 +301,7 @@ class Application {
         switch(act){
             case Action::ApplyOptions:case Action::ToggleSuperResolution:case Action::ToggleFrameGeneration:
             case Action::ToggleMute:update(o);break;
+            case Action::RetryFrameGeneration:if(options.frameGeneration)video->retryFrameGeneration();break;
             case Action::SelectDevice:{auto id=resolve(o.deviceId);open(id,id==options.deviceId?o.profile:L"");break;}
             case Action::Refresh:scan(true);break;
             case Action::Tick:tick();break;

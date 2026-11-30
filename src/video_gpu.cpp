@@ -8,6 +8,7 @@
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <d3dcompiler.h>
+#include <chrono>
 #include <cstring>
 #include <cstdio>
 #include <stdexcept>
@@ -68,6 +69,36 @@ struct Gpu::Data {
     NisGpu nis;
     Texture upscaled; // allocated only for the two-pass FSR path
     bool motionReady=false;double pixelAspect=1;
+    uint64_t inferredId=0; // id of the RIFE result currently in inferredFrame
+    // Ring of in-flight GPU timestamp brackets. Results are read only with
+    // DONOTFLUSH, a few frames later: measuring never stalls the render thread.
+    struct Timing { Ptr<ID3D11Query> disjoint,begin,end; bool pending=false,flow=false; };
+    std::array<Timing,6> timings; size_t timingHead=0; bool timingReady=false;
+    bool flowSample=false; double flowGpuMs=0;
+    void initTiming(){
+        D3D11_QUERY_DESC q{D3D11_QUERY_TIMESTAMP_DISJOINT,0},t{D3D11_QUERY_TIMESTAMP,0};
+        for(auto& x:timings)
+            if(FAILED(d->CreateQuery(&q,x.disjoint.put()))||FAILED(d->CreateQuery(&t,x.begin.put()))||
+               FAILED(d->CreateQuery(&t,x.end.put())))return;
+        timingReady=true;
+    }
+    void pollTiming(){
+        if(!timingReady)return;
+        // Oldest first (timingHead is the next slot to reuse, i.e. the oldest);
+        // stop at the first unfinished bracket (in-order queue).
+        for(size_t k=0;k<timings.size();++k){
+            auto& x=timings[(timingHead+k)%timings.size()];
+            if(!x.pending)continue;
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};UINT64 a=0,b=0;
+            if(ctx->GetData(x.disjoint.get(),&dj,sizeof(dj),D3D11_ASYNC_GETDATA_DONOTFLUSH)!=S_OK)break;
+            if(ctx->GetData(x.begin.get(),&a,sizeof(a),D3D11_ASYNC_GETDATA_DONOTFLUSH)!=S_OK||
+               ctx->GetData(x.end.get(),&b,sizeof(b),D3D11_ASYNC_GETDATA_DONOTFLUSH)!=S_OK)break;
+            x.pending=false;
+            if(x.flow && !dj.Disjoint && dj.Frequency && b>=a){
+                flowGpuMs=double(b-a)*1000./double(dj.Frequency);flowSample=true;
+            }
+        }
+    }
     explicit Data(HWND wnd):window(wnd) {
         D3D_FEATURE_LEVEL chosen{};D3D_FEATURE_LEVEL levels[]={D3D_FEATURE_LEVEL_11_0};
         ck(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -98,6 +129,7 @@ struct Gpu::Data {
         ID3D11SamplerState* samplers[]={linear.get(),point.get()};
         ctx->PSSetSamplers(0,2,samplers);
         auto cb=uniform.get();ctx->PSSetConstantBuffers(0,1,&cb);
+        initTiming();
     }
     void shader(Ptr<ID3D11PixelShader>& dest,const char* entry){
         if(dest)return;
@@ -141,22 +173,33 @@ Gpu::Gpu(HWND h):d(std::make_unique<Data>(h)){}
 Gpu::~Gpu()=default;
 void Gpu::clearHistory(){d->count=0;d->motionReady=false;}
 bool Gpu::pair() const{return d->count>1;}
+bool Gpu::gpuTiming() const{return d->timingReady;}
+bool Gpu::takeFlowGpuMs(double& ms){
+    d->pollTiming();
+    if(!d->flowSample)return false;
+    d->flowSample=false;ms=d->flowGpuMs;return true;
+}
 void Gpu::upload(const Frame& f){
     auto& g=*d;
     g.pixelAspect=f.pixelAspect;
     if(f.width!=g.w||f.height!=g.h){
         g.w=f.width;g.h=f.height;
-        g.frames[0]={};g.frames[1]={};g.inferredFrame={};g.grid1={};g.grid2={};g.generated={};g.residuals={};g.count=0;
+        g.frames[0]={};g.frames[1]={};g.inferredFrame={};g.inferredId=0;g.grid1={};g.grid2={};g.generated={};g.residuals={};g.count=0;
     }
     g.index=1-g.index;auto& t=g.frames[g.index];
     if(!t.tex)t=g.texture(g.w,g.h,DXGI_FORMAT_B8G8R8A8_UNORM,false);
     g.ctx->UpdateSubresource(t.tex.get(),0,nullptr,f.pixels.data(),g.w*4,0);
     g.count=std::min(2,g.count+1);g.motionReady=false;
 }
-Gpu::PresentInfo Gpu::present(const VideoOptions& opt,Crop crop,double fraction,FramePtr* copy,const Frame* inferred) {
+Gpu::PresentInfo Gpu::present(const VideoOptions& opt,Crop crop,double fraction,FramePtr* copy,const Frame* inferred,uint64_t inferredId) {
     PresentInfo result{};
     auto& g=*d;if(!g.count)return result;
     RECT rc{};if(!GetClientRect(g.window,&rc)||rc.right<=0||rc.bottom<=0)return result;
+    const auto entered=std::chrono::steady_clock::now();
+    g.pollTiming();
+    auto* timing=g.timingReady&&!g.timings[g.timingHead].pending?&g.timings[g.timingHead]:nullptr;
+    if(timing){g.ctx->Begin(timing->disjoint.get());g.ctx->End(timing->begin.get());}
+    bool flowFrame=false;
     if(rc.right!=g.vw||rc.bottom!=g.vh){
         g.upscaled={};g.back.reset();ck(g.chain->ResizeBuffers(0,rc.right,rc.bottom,DXGI_FORMAT_UNKNOWN,0),"Resize back buffer");
         Ptr<ID3D11Texture2D> buf;ck(g.chain->GetBuffer(0,__uuidof(ID3D11Texture2D),buf.ppv()),"Get back buffer");
@@ -172,8 +215,11 @@ Gpu::PresentInfo Gpu::present(const VideoOptions& opt,Crop crop,double fraction,
         if(opt.rife && inferred) {
             if(inferred->width!=g.w || inferred->height!=g.h || inferred->pixels.size()!=size_t(g.w)*g.h*4)
                 throw std::runtime_error("Invalid RIFE frame size");
-            if(!g.inferredFrame.tex)g.inferredFrame=g.texture(g.w,g.h,DXGI_FORMAT_B8G8R8A8_UNORM,false);
-            g.ctx->UpdateSubresource(g.inferredFrame.tex.get(),0,nullptr,inferred->pixels.data(),g.w*4,0);
+            if(!g.inferredFrame.tex){g.inferredFrame=g.texture(g.w,g.h,DXGI_FORMAT_B8G8R8A8_UNORM,false);g.inferredId=0;}
+            // A held RIFE result is re-shown on several ticks: upload it once.
+            if(!inferredId || inferredId!=g.inferredId)
+                g.ctx->UpdateSubresource(g.inferredFrame.tex.get(),0,nullptr,inferred->pixels.data(),g.w*4,0);
+            g.inferredId=inferredId;
             input=g.inferredFrame.srv.get();
         }else if(opt.rife || fraction<=.001)input=a; // RIFE miss: never substitute FlowFuse
         else{
@@ -187,7 +233,7 @@ Gpu::PresentInfo Gpu::present(const VideoOptions& opt,Crop crop,double fraction,
                 g.pass(g.fine.get(),g.grid2.rtv.get(),fw,fh,u,a,b,g.grid1.srv.get());g.motionReady=true;
             }
             g.pass(g.synth.get(),g.generated.rtv.get(),g.w,g.h,u,a,b,g.grid2.srv.get());
-            input=g.generated.srv.get();
+            input=g.generated.srv.get();flowFrame=true;
         }
     }
     if(opt.original)crop={};
@@ -240,7 +286,12 @@ Gpu::PresentInfo Gpu::present(const VideoOptions& opt,Crop crop,double fraction,
     result.edgeAAActive=opt.edgeAA && result.native1to1 && !opt.original && !opt.integerScale;
     if(result.edgeAAActive)g.shader(g.aa,"aaPS");
     if(!useFsr&&!useNis)g.pass(useSr?g.show.get():result.edgeAAActive?g.aa.get():g.plain.get(),g.back.get(),g.vw,g.vh,u,nullptr,input,nullptr,useSr?g.residuals.srv.get():nullptr);
+    if(timing){
+        g.ctx->End(timing->end.get());g.ctx->End(timing->disjoint.get());
+        timing->pending=true;timing->flow=flowFrame;g.timingHead=(g.timingHead+1)%g.timings.size();
+    }
     if(copy)*copy=g.copy();
+    result.submitMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-entered).count();
     ck(g.chain->Present(0,0),"Present");
     return result;
 }

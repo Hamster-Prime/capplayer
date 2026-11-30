@@ -1,11 +1,11 @@
 # CapPlayer · 采集卡播放器
 
-为 **HDMI 源 → USB/PCIe 采集卡 → Windows 屏幕与扬声器** 做的本地播放器。打开就是采集画面，不建场景，不推流。原生 C++17 / Win32，无浏览器内核、后台服务、插件市场或联网下载模型。**0.1.3 是可安装的实验版，还没有通过 Switch 真机延迟与稳定性验收。**
+为 **HDMI 源 → USB/PCIe 采集卡 → Windows 屏幕与扬声器** 做的本地播放器。打开就是采集画面，不建场景，不推流。原生 C++17 / Win32，无浏览器内核、后台服务、插件市场或联网下载模型。**0.1.4 是可安装的实验版，还没有通过 Switch 真机延迟与稳定性验收。**
 
 ## 安装和开始
 
-- **要用 RIFE 神经补帧**：选 [RIFE 离线完整版](dist/CapPlayer-0.1.3-x64-rife-setup.exe)，已配套 RIFE 4.26 模型和 Windows x64 运行库。**只用直通、空间超分或 FlowFuse**：选 [轻量版](dist/CapPlayer-0.1.3-x64-setup.exe)，不含这四个文件。两版均可离线安装，均不默认开启增强。
-- 安装到当前用户的 `%LOCALAPPDATA%\Programs\CapPlayer`，从开始菜单启动。无需管理员权限。安装程序未做 Authenticode 签名；另见 [0.1.3 源码包](dist/CapPlayer-0.1.3-source.zip) 和 [SHA256SUMS](dist/SHA256SUMS)。
+- **要用 RIFE 神经补帧**：选 [RIFE 离线完整版](dist/CapPlayer-0.1.4-x64-rife-setup.exe)，已配套 RIFE 4.26 模型和 Windows x64 运行库。**只用直通、空间超分或 FlowFuse**：选 [轻量版](dist/CapPlayer-0.1.4-x64-setup.exe)，不含这四个文件。两版均可离线安装，均不默认开启增强。
+- 安装到当前用户的 `%LOCALAPPDATA%\Programs\CapPlayer`，从开始菜单启动。无需管理员权限。安装程序未做 Authenticode 签名；另见 [0.1.4 源码包](dist/CapPlayer-0.1.4-source.zip) 和 [SHA256SUMS](dist/SHA256SUMS)。
 - 需要 Windows 10/11 x64、D3D11 feature level 11.0 显卡、能通过 Media Foundation 打开的采集设备。Windows N 需先启用 Media Feature Pack；截图和录像使用系统 WIC / H.264 / AAC 组件。
 - 接入 HDMI 和采集卡，关闭占用设备的 OBS 等软件，允许桌面应用访问摄像头及麦克风。首次优先识别采集卡；以后按设备符号链接恢复输入模式和源档。若设备名称不足以自动识别，按 **F2 → 设备与配置**。
 - 若无声，打开 **声音与同步**：程序优先匹配同一物理设备容器，其次匹配唯一的设备名称，不会盲用系统默认麦克风。根据需要选择采集音频端点和扬声器；独占请求失败会明确回退共享。初次音量 45%，逐档记忆。
@@ -18,8 +18,8 @@
 | 唤出窗口控件 | 移到顶部标题区或底部胶囊位置才显示；停在控件上不会收起。离开窗口立即隐藏，回到画面约 3 秒后收起，单独在画面中移动不会唤出。按住画面中央或标题可拖动；移动和缩放期间不显示控件 |
 | 全屏 / 返回 | 双击画面、F11；Esc 退全屏 |
 | 设备 / 设置 | F2。设备下拉可手选，刷新可重试连接 |
-| 超分 | 底栏开关，F2 选算法。实际放大时可用 FSR 1（EASU + RCAS）；NVIDIA 上还可用 NIS（NVIDIA Image Scaling）和学习式 EdgeNet。AMD / Intel 的放大列表只给 FSR。NVIDIA 的 DLSS 5 实验项可选但**不运行**。NIS 和 FSR 1 都是空间算法，不是 DLSS 或 AI |
-| 补帧 | F2 选择内置「块匹配光流 + FlowFuse」或可选「RIFE 4.26 · 本地 DirectML」，再开底栏补帧。目标 60 / 120 / 144 / 240 Hz 不是实测速率。完整版已含模型与三个 DLL；轻量版可后装。要求 D3D12 / DirectML，详见 [离线配置](docs/RIFE.md)。缺组件时有状态提示并显示真实帧，不改用 FlowFuse 冒充 RIFE |
+| 超分 | 底栏开关，F2 选算法。实际放大时可用 FSR 1（EASU + RCAS）；NVIDIA 上还可用 NIS（NVIDIA Image Scaling）和学习式 EdgeNet。AMD / Intel 的放大列表只给 FSR。不提供 DLSS（旧档案中的 DLSS 实验项读取为超分关闭）。NIS 和 FSR 1 都是空间算法，不是 DLSS 或 AI |
+| 补帧 | F2 选择内置「块匹配光流 + FlowFuse」或可选「RIFE 4.26 · 本地 DirectML」，再开底栏补帧。目标 60 / 120 / 144 / 240 Hz 不是实测速率，且自动限制在显示器刷新率以内；信号帧率已不低于该速率时显示「无需补帧」。完整版已含模型与三个 DLL；轻量版可后装。要求 D3D12 / DirectML，详见 [离线配置](docs/RIFE.md)。RIFE 缺组件或推理跟不上时，自动改用 FlowFuse 并在提示与视频信息中注明，不会冒充 RIFE。显卡合成一帧超过一个真实帧周期时暂停补帧，底栏按钮变为「重试」，点一次即可再开 |
 | 视频信息常显 | F2 → 设备与配置 →「常显视频信息（不展开工具栏）」；默认关闭，按设备档记忆 |
 | 原始裁切 / 恢复裁切 | O。可调整四边像素、色彩和整数缩放 |
 | 静音、音量 | M 或底栏音量控件 |
@@ -67,9 +67,9 @@ mkdir -p dist && makensis -V2 packaging/installer.nsi
 python3 tools/stage_rife.py --ort /path/to/ort.1.24.4.nupkg --directml /path/to/directml.1.15.4.nupkg --model /path/to/rife_v2/rife_v4.26.onnx --stage build-win/rife-stage
 makensis -V2 -DRIFE_STAGE="$PWD/build-win/rife-stage" packaging/installer.nsi
 python3 tools/source_bundle.py
-(cd dist && sha256sum CapPlayer-0.1.3-source.zip CapPlayer-0.1.3-x64-setup.exe CapPlayer-0.1.3-x64-rife-setup.exe > SHA256SUMS && sha256sum -c SHA256SUMS)
+(cd dist && sha256sum CapPlayer-0.1.4-source.zip CapPlayer-0.1.4-x64-setup.exe CapPlayer-0.1.4-x64-rife-setup.exe > SHA256SUMS && sha256sum -c SHA256SUMS)
 ```
 
-**验证**：Linux 下 `cmake -S . -B build-linux && cmake --build build-linux && ctest --test-dir build-linux --output-on-failure` 检查音频 DSP、画面几何、补帧节拍和 RIFE 异步调度。Windows 另有配置档、WIC、UI、端点和启动退出测试；在交互式桌面用 `video_gpu_test.exe` 测真实 D3D11 着色器，用 `ui_export_smoke.exe --mp4` 测系统编码器。详见 [DLSS 5 / FSR 核查](docs/VENDORS.md)、[交付报告](docs/DELIVERY.md)、[视频算法、指标与图片](docs/VIDEO.md)、[真机验收步骤](docs/ACCEPTANCE.md)。
+**验证**：Linux 下 `cmake -S . -B build-linux && cmake --build build-linux && ctest --test-dir build-linux --output-on-failure` 检查音频 DSP、画面几何、补帧节拍、RIFE 异步调度和 RIFE 并行 CPU 暂存。Windows 另有配置档、WIC、UI、端点和启动退出测试；在交互式桌面用 `video_gpu_test.exe` 测真实 D3D11 着色器，用 `ui_export_smoke.exe --mp4` 测系统编码器。详见 [超分 / 补帧来源核查](docs/VENDORS.md)、[交付报告](docs/DELIVERY.md)、[视频算法、指标与图片](docs/VIDEO.md)、[真机验收步骤](docs/ACCEPTANCE.md)。
 
 源码布局：`src/video*.cpp` 采集与图形，`shaders/` 模型与复现，`src/audio*` 监听/DSP，`src/ui.*` 中文交互，`src/export.*` 导出，`src/config.*` 与 `src/main.cpp` 设备生命周期、配置和同步，`tests/` 离线测试。默认直通不加载 RIFE；FSR 1、NIS、可选推理接口及预编译工具链相关许可见 [notices](notices/README.txt)。

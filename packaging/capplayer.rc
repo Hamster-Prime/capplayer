@@ -1,7 +1,7 @@
 #include <windows.h>
 1 VERSIONINFO
-FILEVERSION 0,1,3,0
-PRODUCTVERSION 0,1,3,0
+FILEVERSION 0,1,4,0
+PRODUCTVERSION 0,1,4,0
 FILEFLAGSMASK 0x3fL
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
@@ -12,8 +12,8 @@ BEGIN
   BEGIN
    VALUE "FileDescription", "CapPlayer - HDMI Capture Player\0"
    VALUE "ProductName", "CapPlayer\0"
-   VALUE "ProductVersion", "0.1.3\0"
-   VALUE "FileVersion", "0.1.3\0"
+   VALUE "ProductVersion", "0.1.4\0"
+   VALUE "FileVersion", "0.1.4\0"
   END
  END
  BLOCK "VarFileInfo"
@@ -23,3 +23,8 @@ BEGIN
 END
 
 101 ICON "capplayer.ico"
+
+#ifdef CAPPLAYER_RC_MANIFEST
+// MinGW: embed directly. MSVC merges capplayer.manifest through the linker.
+1 24 "capplayer.manifest"
+#endif

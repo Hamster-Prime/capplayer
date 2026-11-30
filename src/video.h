@@ -29,7 +29,15 @@ struct VideoStats {
     bool live=false, srActive=false, flowActive=false, flowOverloaded=false;
     int width=0,height=0,cropWidth=0,cropHeight=0,viewWidth=0,viewHeight=0;
     bool rifeActive=false;
-    std::wstring rifeError; // local runtime/model failure; never silently substitute a backend
+    // RIFE could not keep up (or failed to load) and FlowFuse took over. This is
+    // always reported, never a silent substitution; retry re-attempts RIFE.
+    bool rifeFallback=false;
+    std::wstring rifeError; // local runtime/model failure reported to the user
+    // Interpolation target actually used: the request capped at the refresh
+    // rate of the monitor showing the video. 0 when off.
+    int targetFps=0, displayHz=0;
+    // Real frames arrive as fast as the (capped) target: nothing to insert.
+    bool flowNoHeadroom=false;
     bool native1to1=false, edgeAAActive=false;
     int runningSr=0; // the last successfully presented SR algorithm, not the requested option
     Scan inputScan=Scan::Unknown;
@@ -58,6 +66,9 @@ public:
     void start(const std::wstring& id={}, int modeIndex=-1);
     void stop();
     void options(const VideoOptions& value);
+    // Clear a frame-generation overload / RIFE fallback and try again with the
+    // current options (same effect as switching interpolation off and on).
+    void retryFrameGeneration();
     VideoStats stats() const;
     // Invoked on capture thread before enhancement, must be non-blocking.
     void onRaw(std::function<void(FramePtr)> callback);

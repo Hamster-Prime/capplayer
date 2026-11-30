@@ -127,8 +127,8 @@ static void ui(){
     expect(pin&&apply&&!w.options().persistentInfo,"Pinned telemetry setting defaults off");
     SendMessageW(pin,BM_CLICK,0,0);SendMessageW(apply,BM_CLICK,0,0);
     expect(!IsWindowVisible(form)&&w.options().persistentInfo&&IsWindowVisible(osd),"Apply telemetry setting");
-    // Mock adapter identity only. The experimental entry must persist without
-    // ever being mapped to an actual GPU pass, including on non-NVIDIA cards.
+    // Mock adapter identity only. NVIDIA lists the real NIS backend and no
+    // longer offers the removed, never-rendering DLSS experiment.
     w.setAdapterVendor(0x10de);
     SendMessageW(w.hwnd(),WM_KEYDOWN,VK_F2,0);
     HWND quality=nullptr;
@@ -145,17 +145,18 @@ static void ui(){
         }
         return false;
     };
+    expect(SendMessageW(quality,CB_GETCOUNT,0,0)==5&&!selectSr(capui::sr::RetiredExperiment),"No DLSS entry on NVIDIA");
     expect(selectSr(capui::sr::Nis),"NVIDIA offers actual NIS backend");
-    expect(selectSr(capui::sr::Dlss5Experiment),"NVIDIA has selectable DLSS 5 experiment");
-    expect(FindWindowExW(form,nullptr,L"STATIC",L"DLSS 5 实验模式：本版未集成神经渲染运行库；不执行超分，不加载第三方 DLL。")!=nullptr,
-        "Selecting experiment explains runtime unavailability");
     SendMessageW(apply,BM_CLICK,0,0);
-    expect(w.options().superResolution&&w.options().srQuality==capui::sr::Dlss5Experiment&&
-        capui::sr::backend(true,w.options().srQuality)==0,"Experiment cannot run an unrelated GPU algorithm");
+    expect(w.options().superResolution&&w.options().srQuality==capui::sr::Nis&&
+        capui::sr::backend(true,w.options().srQuality)==capui::sr::Nis,"NIS selection applies");
+    // A profile still holding the retired experiment ID loads as "off".
+    auto legacy=w.options();legacy.superResolution=true;legacy.srQuality=capui::sr::RetiredExperiment;w.setOptions(legacy);
+    expect(!w.options().superResolution&&w.options().srQuality!=capui::sr::RetiredExperiment,"Legacy DLSS profile maps to off");
     for(auto vendor:{0x8086,0x1002}){
         w.setAdapterVendor(vendor);SendMessageW(w.hwnd(),WM_KEYDOWN,VK_F2,0);
         if(vendor==0x8086)expect(!w.options().superResolution,"Changing GPU does not silently enable FSR");
-        expect(SendMessageW(quality,CB_GETCOUNT,0,0)==2&&!selectSr(capui::sr::Dlss5Experiment)&&selectSr(capui::sr::Fsr1),
+        expect(SendMessageW(quality,CB_GETCOUNT,0,0)==2&&!selectSr(capui::sr::Nis)&&selectSr(capui::sr::Fsr1),
             "Intel and AMD offer only off and FSR");
         SendMessageW(apply,BM_CLICK,0,0);
         expect(w.options().srQuality==capui::sr::Fsr1&&capui::sr::backend(w.options().superResolution,w.options().srQuality)==3,

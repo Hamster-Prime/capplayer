@@ -63,6 +63,9 @@ capui::Options Config::load(const std::wstring& id,std::wstring name)const{
     o.cover=k.number(L"AllowCoverCrop",0,0,1)!=0;
     B(exclusiveAudio);B(mute);B(leveling);B(nightMode);
     N(modeIndex,-1,2047);N(srQuality,1,capui::sr::Nis);N(targetFps,60,240);
+    // The never-rendering DLSS experiment was removed; such a profile simply
+    // has super resolution off (the UI then offers the vendor's default).
+    if(o.srQuality==capui::sr::RetiredExperiment){o.superResolution=false;o.srQuality=capui::sr::EdgeBalanced;}
     if(o.targetFps!=60&&o.targetFps!=120&&o.targetFps!=144&&o.targetFps!=240)o.targetFps=120;
     N(cropLeft,-8192,8192);N(cropRight,-8192,8192);N(cropTop,-8192,8192);N(cropBottom,-8192,8192);
     N(audioDelayMs,-500,500);F(volume,0,1000);F(brightness,-500,500);F(contrast,500,2000);F(gamma,500,2000);

@@ -2,7 +2,7 @@ Unicode true
 Target amd64-unicode
 !include "MUI2.nsh"
 !include "x64.nsh"
-!define VERSION "0.1.3"
+!define VERSION "0.1.4"
 !ifndef APP_EXE
 !define APP_EXE "..\build-win\CapPlayer.exe"
 !endif
@@ -20,7 +20,7 @@ RequestExecutionLevel user
 SetCompressor /SOLID lzma
 Icon capplayer.ico
 UninstallIcon capplayer.ico
-VIProductVersion "0.1.3.0"
+VIProductVersion "0.1.4.0"
 VIAddVersionKey "ProductName" "CapPlayer"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "FileDescription" "CapPlayer 采集卡播放器安装程序"

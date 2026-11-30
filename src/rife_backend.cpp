@@ -4,6 +4,7 @@
 #include "rife_backend.h"
 #include "rife_input.h"
 #include "rife_model.h"
+#include "parallel_rows.h"
 #include "rife_ort/onnxruntime_c_api.h"
 #include <algorithm>
 #include <array>
@@ -172,18 +173,21 @@ struct RifeBackend::Impl {
         auto f=std::make_shared<Frame>(); f->width=w;f->height=h;f->pixelAspect=b->pixelAspect;
         f->timestamp=static_cast<int64_t>(((1.-t)*double(a->timestamp)+t*double(b->timestamp)));
         f->pixels.resize(bytes);
-        for(int y=0;y<h;++y) {
-            checkCancel();
-            for(int x=0;x<w;++x){
-                size_t i=size_t(y)*pw+x,j=4*(size_t(y)*w+x);
-                for(int c=0;c<3;++c) {
-                    float v=output[(2-c)*plane+i];
-                    if(!std::isfinite(v)) throw std::runtime_error("RIFE: non-finite model output");
-                    f->pixels[j+c]=static_cast<uint8_t>(std::clamp(v,0.f,1.f)*255.f+.5f);
+        uint8_t* pixels=f->pixels.data();
+        parallelRows(h,[&](int y0,int y1){
+            for(int y=y0;y<y1;++y) {
+                checkCancel();
+                for(int x=0;x<w;++x){
+                    size_t i=size_t(y)*pw+x,j=4*(size_t(y)*w+x);
+                    for(int c=0;c<3;++c) {
+                        float v=output[(2-c)*plane+i];
+                        if(!std::isfinite(v)) throw std::runtime_error("RIFE: non-finite model output");
+                        pixels[j+c]=static_cast<uint8_t>(std::clamp(v,0.f,1.f)*255.f+.5f);
+                    }
+                    pixels[j+3]=255;
                 }
-                f->pixels[j+3]=255;
             }
-        }
+        });
         return f;
     }
 };

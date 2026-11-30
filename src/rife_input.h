@@ -1,6 +1,7 @@
 // CPU staging for the single-input rife_v2 graph [RGB(A), RGB(B), phase].
 // Only the inference worker accesses this object. Captured frames are immutable.
 #pragma once
+#include "parallel_rows.h"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -42,17 +43,20 @@ public:
             // A failed or interrupted write must never leave the prior key valid.
             previousA.reset();previousB.reset();
             values.resize(7*plane);
-            for(int y=0;y<ph;++y) {
-                checkCancel();
-                const size_t row=size_t(std::min(y,h-1))*w;
-                for(int x=0;x<pw;++x) {
-                    const size_t i=size_t(y)*pw+x,s=4*(row+std::min(x,w-1));
-                    for(int c=0;c<3;++c) {
-                        values[plane*c+i]=a->pixels[s+2-c]*(1.f/255.f);
-                        values[plane*(3+c)+i]=b->pixels[s+2-c]*(1.f/255.f);
+            float* out=values.data();
+            parallelRows(ph,[&](int y0,int y1){
+                for(int y=y0;y<y1;++y) {
+                    checkCancel();
+                    const size_t row=size_t(std::min(y,h-1))*w;
+                    for(int x=0;x<pw;++x) {
+                        const size_t i=size_t(y)*pw+x,s=4*(row+std::min(x,w-1));
+                        for(int c=0;c<3;++c) {
+                            out[plane*c+i]=a->pixels[s+2-c]*(1.f/255.f);
+                            out[plane*(3+c)+i]=b->pixels[s+2-c]*(1.f/255.f);
+                        }
                     }
                 }
-            }
+            });
             previousA=a;previousB=b;
             paddedWidth=pw;paddedHeight=ph;
         }

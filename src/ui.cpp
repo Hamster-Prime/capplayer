@@ -7,23 +7,38 @@
 #include <cwchar>
 #include <cwctype>
 #include <iterator>
+#include <map>
 #include <utility>
 
 namespace capui {
 namespace {
-constexpr COLORREF surface=RGB(23,27,33), paper=RGB(244,246,249), ink=RGB(27,39,51),
+constexpr COLORREF surface=RGB(23,27,33),
     muted=RGB(170,182,196), mint=RGB(98,227,185);
+// Settings window: dark surfaces matching the player, one accent.
+constexpr COLORREF sBg=RGB(18,21,26), sSide=RGB(13,16,20), sCard=RGB(27,32,39), sCardLine=RGB(40,47,56),
+    sField=RGB(36,42,50), sFieldLine=RGB(58,67,78), sText=RGB(234,239,245), sMuted=RGB(146,158,172),
+    sAccentInk=RGB(9,34,27), sStatus=RGB(176,222,206);
 constexpr wchar_t rootClass[]=L"CapPlayer.Main", panelClass[]=L"CapPlayer.Overlay", videoClass[]=L"CapPlayer.Surface";
 constexpr wchar_t dockClass[]=L"CapPlayer.Dock";
 constexpr ULONGLONG idleMs=2900;
 constexpr int titleHeight=38, cornerDiameter=26;
+// Settings geometry in DIP. Content cards span [cardX, cardX+cardW).
+constexpr int formW=820, formH=584, sideW=200, cardX=224, cardW=572, innerX=240, innerW=540, fieldX=336, footerY=524;
+constexpr int pageCount=4;
 enum Id { Shot=101, Record, Sr, Flow, Mute, VolDown, VolUp, Full, Settings, Original,
     Dev=201, Mode, Profile, SwitchProfile, Rescan, Osd, Info, Input, Output, Exclusive, Level, Night,
     Volume, Delay, AudioState, Quality, Target, AutoCrop, Raw, Pixel, Cover, Left, Top, Right, Bottom,
-    Brightness, Contrast, Gamma, Apply, Cancel, TabDev, TabVideo, TabAudio, Folder, EdgeAA, QualityNote, FgBackend };
+    Brightness, Contrast, Gamma, Apply, Cancel, Folder, EdgeAA, QualityNote, FgBackend,
+    TabDev=301, TabVideo, TabPicture, TabAudio };
 const Id dockIds[]={Shot,Record,Sr,Flow,Mute,VolDown,VolUp,Full,Settings};
 const wchar_t* dockTitles[]={L"截图",L"录制",L"超分",L"补帧",L"声音",L"−",L"＋",L"全屏",L"设置"};
 const int dockWidths[]={61,64,68,68,70,42,42,63,64};
+const Id toggleIds[]={Osd,Info,AutoCrop,Raw,Pixel,Cover,EdgeAA,Exclusive,Level,Night};
+// Owner-drawn button kinds (low byte of GWLP_USERDATA); 0x100 = sits on a card.
+enum ButtonKind { BtnSecondary=0, BtnPrimary=1, BtnNav=2, BtnToggle=3 };
+constexpr LONG_PTR onCard=0x100;
+// Painted text styles of the settings form.
+enum TextStyle { TxTitle, TxSub, TxHeader, TxLabel, TxNote, TxSmall, TxStatus };
 
 HFONT makeFont(int px, bool bold) {
     return CreateFontW(-px,0,0,0,bold?FW_SEMIBOLD:FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
@@ -37,7 +52,7 @@ void fill(HDC dc,RECT rect,COLORREF color) {
 }
 void draw(HDC dc,HFONT f,COLORREF color,RECT rect,const std::wstring& s,UINT flags=DT_LEFT|DT_SINGLELINE|DT_VCENTER) {
     HGDIOBJ old=SelectObject(dc,f); SetTextColor(dc,color);SetBkMode(dc,TRANSPARENT);
-    DrawTextW(dc,s.c_str(),(int)s.size(),&rect,flags|DT_NOPREFIX|DT_END_ELLIPSIS); SelectObject(dc,old);
+    DrawTextW(dc,s.c_str(),(int)s.size(),&rect,flags|DT_NOPREFIX|((flags&DT_WORDBREAK)?0:DT_END_ELLIPSIS)); SelectObject(dc,old);
 }
 void roundRegion(HWND h,int w,int ht,int r) {
     HRGN rg=CreateRoundRectRgn(0,0,w+1,ht+1,r,r); if(rg && !SetWindowRgn(h,rg,TRUE))DeleteObject(rg);
@@ -45,8 +60,17 @@ void roundRegion(HWND h,int w,int ht,int r) {
 void pill(HDC dc,RECT r,COLORREF color){
     auto oldP=SelectObject(dc,GetStockObject(NULL_PEN)),oldB=SelectObject(dc,GetStockObject(DC_BRUSH));
     SetDCBrushColor(dc,color);
-    int d=r.bottom-r.top;RoundRect(dc,r.left,r.top,r.right,r.bottom,d,d);
+    int d=r.bottom-r.top;RoundRect(dc,r.left,r.top,r.right+1,r.bottom+1,d,d);
     SelectObject(dc,oldP);SelectObject(dc,oldB);
+}
+// Rounded rectangle with an optional 1px outline (CLR_INVALID = none).
+void panel(HDC dc,RECT r,int diameter,COLORREF body,COLORREF line=CLR_INVALID){
+    HPEN pen=line==CLR_INVALID?nullptr:CreatePen(PS_SOLID,1,line);
+    auto oldP=SelectObject(dc,pen?(HGDIOBJ)pen:GetStockObject(NULL_PEN));
+    auto oldB=SelectObject(dc,GetStockObject(body==CLR_INVALID?HOLLOW_BRUSH:DC_BRUSH));
+    if(body!=CLR_INVALID)SetDCBrushColor(dc,body);
+    RoundRect(dc,r.left,r.top,r.right+(pen?0:1),r.bottom+(pen?0:1),diameter,diameter);
+    SelectObject(dc,oldP);SelectObject(dc,oldB);if(pen)DeleteObject(pen);
 }
 int windowDpi(HWND h){
     // Windows 10 1607+; keep the player loadable on earlier Windows 10.
@@ -56,16 +80,24 @@ int windowDpi(HWND h){
     HDC dc=GetDC(h);int dpi=dc?GetDeviceCaps(dc,LOGPIXELSX):96;if(dc)ReleaseDC(h,dc);
     return dpi;
 }
-void disableSystemOutline(HWND h){
-    // Windows 11 can still add a DWM-colored border outside WM_NCPAINT.
-    // DWMWA_BORDER_COLOR / DWMWA_COLOR_NONE; other releases ignore the hint.
+void dwmAttribute(HWND h,DWORD attribute,DWORD value){
     HMODULE dwm=LoadLibraryExW(L"dwmapi.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
     if(!dwm)return;
     using Fn=HRESULT(WINAPI*)(HWND,DWORD,LPCVOID,DWORD);
     auto fn=(Fn)GetProcAddress(dwm,"DwmSetWindowAttribute");
-    DWORD none=0xfffffffeu;
-    if(fn)fn(h,34,&none,sizeof(none));
+    if(fn)fn(h,attribute,&value,sizeof(value));
     FreeLibrary(dwm);
+}
+void disableSystemOutline(HWND h){
+    // Windows 11 can still add a DWM-colored border outside WM_NCPAINT.
+    // DWMWA_BORDER_COLOR / DWMWA_COLOR_NONE; other releases ignore the hint.
+    dwmAttribute(h,34,0xfffffffeu);
+}
+void darkCaption(HWND h){
+    // DWMWA_USE_IMMERSIVE_DARK_MODE (20; 19 before Windows 10 20H1) and a
+    // caption colour that continues the form. Unsupported releases ignore it.
+    dwmAttribute(h,20,TRUE);dwmAttribute(h,19,TRUE);
+    dwmAttribute(h,35,sSide);dwmAttribute(h,34,sCardLine);
 }
 void setText(HWND h,const std::wstring& s) { if(h)SetWindowTextW(h,s.c_str()); }
 std::wstring getText(HWND h) {
@@ -75,8 +107,6 @@ std::wstring getText(HWND h) {
 void choose(HWND h,int index) { SendMessageW(h,CB_SETCURSEL,index,0); }
 int selected(HWND h) { return (int)SendMessageW(h,CB_GETCURSEL,0,0); }
 void item(HWND h,const wchar_t* name) {SendMessageW(h,CB_ADDSTRING,0,(LPARAM)name);}
-void check(HWND h,bool b) {SendMessageW(h,BM_SETCHECK,b?BST_CHECKED:BST_UNCHECKED,0);}
-bool checked(HWND h){return SendMessageW(h,BM_GETCHECK,0,0)==BST_CHECKED;}
 using Devices=std::vector<std::pair<std::wstring,std::wstring>>;
 void fillList(HWND h,const Devices& list,const std::wstring& key,const wchar_t* empty) {
     if(!h)return;
@@ -87,19 +117,49 @@ void fillList(HWND h,const Devices& list,const std::wstring& key,const wchar_t* 
 std::wstring selectedId(HWND h,const Devices& list) {
     int n=selected(h)-1;return n>=0 && (size_t)n<list.size()?list[n].first:L"";
 }
+// 24-unit line glyphs for the settings navigation, no icon font dependency.
+void navGlyph(HDC dc,int index,int x,int y,int size,int stroke,COLORREF fg){
+    auto xx=[&](int n){return x+MulDiv(n,size,24);};
+    auto yy=[&](int n){return y+MulDiv(n,size,24);};
+    auto line=[&](int x1,int y1,int x2,int y2){MoveToEx(dc,xx(x1),yy(y1),nullptr);LineTo(dc,xx(x2),yy(y2));};
+    HPEN pen=CreatePen(PS_SOLID,std::max(1,stroke),fg);
+    auto oldPen=SelectObject(dc,pen),oldBrush=SelectObject(dc,GetStockObject(HOLLOW_BRUSH));
+    switch(index){
+    case 0: // capture source: a display on a stand
+        RoundRect(dc,xx(2),yy(3),xx(22),yy(17),MulDiv(4,size,24),MulDiv(4,size,24));
+        line(12,17,12,21);line(7,21,17,21);break;
+    case 1: // enhancement: frame with an enlarging arrow
+        Rectangle(dc,xx(2),yy(8),xx(15),yy(21));line(9,14,21,3);line(14,3,21,3);line(21,3,21,10);break;
+    case 2: // picture adjustment: crop marks
+        line(6,2,6,18);line(6,18,22,18);line(2,6,18,6);line(18,6,18,22);break;
+    default: // audio: speaker and wave
+        line(2,9,6,9);line(6,9,12,4);line(12,4,12,20);line(12,20,6,15);line(6,15,2,15);line(2,15,2,9);
+        line(16,8,19,12);line(19,12,16,16);break;
+    }
+    SelectObject(dc,oldPen);SelectObject(dc,oldBrush);DeleteObject(pen);
+}
 }
 
 struct Window::Impl {
     Window& win;
-    HFONT textFont=nullptr,strongFont=nullptr,titleFont=nullptr,formFont=nullptr,formStrong=nullptr;
-    HBRUSH pageBrush=CreateSolidBrush(paper);
+    HFONT textFont=nullptr,strongFont=nullptr,titleFont=nullptr,smallFont=nullptr;
+    HFONT formFont=nullptr,formStrong=nullptr,formSmall=nullptr,formTitle=nullptr,formHeader=nullptr;
+    HBRUSH bgBrush=CreateSolidBrush(sBg),fieldBrush=CreateSolidBrush(sField);
     HWND empty=nullptr, toast=nullptr;
     HWND tooltip=nullptr;
     Devices inputs,outputs;
     std::vector<std::pair<int,std::wstring>> modes;
-    std::vector<HWND> pages[3];
+    std::vector<HWND> pages[pageCount];
     struct FormControl{HWND h;int x,y,w,height;bool strong;};
     std::vector<FormControl> formControls;
+    // Painted (non-window) parts of the form, in DIP. page -1 = every page.
+    struct FormText{int page,x,y,w,h;std::wstring s;TextStyle style;int id;};
+    struct FormBox{int page,x,y,w,h;bool field;int id;};
+    std::vector<FormText> formTexts;
+    std::vector<FormBox> formBoxes;
+    std::map<int,bool> toggles;
+    int focusedField=0;
+    static inline WNDPROC comboBase=nullptr;
     int formDpi=96;
     std::array<RECT,std::size(dockIds)> hit{};
     int page=0, hover=-1, captionHover=-1, captionPressed=-1, dpi=96;
@@ -110,14 +170,17 @@ struct Window::Impl {
     ULONGLONG leftControls=0, expireToast=0;
     std::wstring toastMessage;
     explicit Impl(Window& w):win(w){}
-    ~Impl(){DeleteObject(textFont);DeleteObject(strongFont);DeleteObject(titleFont);DeleteObject(formFont);DeleteObject(formStrong);DeleteObject(pageBrush);}
+    ~Impl(){
+        for(HFONT f:{textFont,strongFont,titleFont,smallFont,formFont,formStrong,formSmall,formTitle,formHeader})DeleteObject(f);
+        DeleteObject(bgBrush);DeleteObject(fieldBrush);
+    }
     int px(int v) const {return MulDiv(v,dpi,96);}
     HWND ctrl(int id) const {return GetDlgItem(win.settings_,id);}
     void initFonts(int newDpi){
         dpi=newDpi>0?newDpi:96;
-        auto oldFont=textFont,oldStrong=strongFont,oldTitle=titleFont;
-        textFont=makeFont(px(14),false);strongFont=makeFont(px(14),true);titleFont=makeFont(px(23),true);
-        DeleteObject(oldFont);DeleteObject(oldStrong);DeleteObject(oldTitle);
+        auto oldFont=textFont,oldStrong=strongFont,oldTitle=titleFont,oldSmall=smallFont;
+        textFont=makeFont(px(14),false);strongFont=makeFont(px(14),true);titleFont=makeFont(px(23),true);smallFont=makeFont(px(12),false);
+        DeleteObject(oldFont);DeleteObject(oldStrong);DeleteObject(oldTitle);DeleteObject(oldSmall);
     }
     void layoutDock(){
         RECT c{};GetClientRect(win.menu_,&c);
@@ -191,7 +254,12 @@ struct Window::Impl {
             oval(2,2,22,22);SetDCBrushColor(dc,fg);SelectObject(dc,GetStockObject(DC_BRUSH));
             if(win.status_.recording)rect(8,8,16,16);else oval(7,7,17,17);break;
         case Sr:rect(2,4,20,21);line(7,16,21,2);line(14,2,21,2);line(21,2,21,9);break;
-        case Flow:line(2,5,10,12);line(10,12,2,19);line(10,5,18,12);line(18,12,10,19);line(21,5,21,19);break;
+        case Flow:
+            if(win.status_.flowOverloaded){ // circular "retry" arrow
+                Arc(dc,xx(3),yy(3),xx(21),yy(21),xx(21),yy(9),xx(14),yy(3));
+                line(21,3,21,9);line(21,9,15,9);
+            }else {line(2,5,10,12);line(10,12,2,19);line(10,5,18,12);line(18,12,10,19);line(21,5,21,19);}
+            break;
         case Mute:
             line(2,9,6,9);line(6,9,12,4);line(12,4,12,20);line(12,20,6,15);line(6,15,2,15);line(2,15,2,9);
             if(win.options_.mute){line(16,8,23,16);line(23,8,16,16);}else {line(16,8,19,12);line(19,12,16,16);}
@@ -206,11 +274,66 @@ struct Window::Impl {
         }
         SelectObject(dc,oldPen);SelectObject(dc,oldBrush);DeleteObject(pen);
     }
+    void paintOsd(HDC dc,RECT c){
+        const auto& s=win.status_;
+        fill(dc,c,RGB(10,13,16));
+        RECT body=c;panel(dc,body,px(13),RGB(19,24,30),RGB(52,62,73));
+        // Header: accent dot, title and a recording chip.
+        RECT dot{px(15),px(16),px(23),px(24)};pill(dc,dot,s.live?mint:muted);
+        draw(dc,strongFont,RGB(240,244,248),{px(31),px(9),c.right-px(100),px(31)},L"视频信息");
+        if(s.recording){
+            RECT chip{c.right-px(86),px(10),c.right-px(12),px(30)};pill(dc,chip,RGB(118,34,40));
+            draw(dc,smallFont,RGB(255,214,208),chip,L"●  录制中",DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+        }
+        RECT rule{px(14),px(37),c.right-px(14),px(37)+std::max(1,px(1))};fill(dc,rule,RGB(40,49,58));
+        // Each metric gets its own row: a long algorithm name must not push
+        // the latency value off a narrow player.
+        auto detail=s.algorithm.empty()?std::wstring(L"无超分 / 无补帧"):s.algorithm;
+        if(s.flowActive && s.targetFps>0)detail+=L" · "+std::to_wstring(s.targetFps)+L" Hz";
+        const std::pair<const wchar_t*,std::wstring> rows[]={
+            {L"画面",s.mode},
+            {L"帧率",L"采集 "+number(s.sourceFps)+L"  ·  呈现 "+number(s.presentFps)+L"  ·  新补帧 "+number(s.generatedFps)+L" fps"},
+            {L"增强",detail},
+            {L"延迟",L"约 "+number(s.videoDelayMs)+L" ms  ·  视频链路参考，非端到端"}};
+        int y=px(43);
+        for(size_t k=0;k<std::size(rows);++k){
+            draw(dc,smallFont,RGB(128,141,156),{px(16),y,px(58),y+px(22)},rows[k].first);
+            const bool warn=k==2&&s.flowOverloaded;
+            draw(dc,k==0?strongFont:textFont,warn?RGB(255,196,128):k==0?RGB(244,247,249):RGB(196,206,217),
+                 {px(58),y,c.right-px(14),y+px(22)},rows[k].second);
+            y+=px(22);
+        }
+    }
+    void paintEmpty(HDC dc,RECT c){
+        const auto& s=win.status_;
+        fill(dc,c,RGB(10,13,16));
+        panel(dc,c,px(18),surface,RGB(52,62,73));
+        // Icon tile
+        RECT tile{px(22),px(24),px(22)+px(44),px(24)+px(44)};panel(dc,tile,px(12),RGB(30,52,48));
+        navGlyph(dc,0,tile.left+px(10),tile.top+px(10),px(24),std::max(1,px(2)),mint);
+        const int x=px(82);
+        draw(dc,smallFont,mint,{x,px(20),c.right-px(18),px(38)},L"CAPPLAYER  ·  采集监看");
+        draw(dc,titleFont,RGB(242,245,249),{x,px(38),c.right-px(18),px(72)},L"等待视频信号");
+        draw(dc,textFont,muted,{x,px(76),c.right-px(20),px(128)},
+             s.message.empty()?L"连接采集卡，或打开设置选择视频设备。":s.message,DT_LEFT|DT_WORDBREAK|DT_EDITCONTROL);
+        RECT rule{px(22),px(138),c.right-px(22),px(138)+std::max(1,px(1))};fill(dc,rule,RGB(42,50,59));
+        // Keyboard hints as quiet key caps.
+        int hx=px(22);const int top=px(148),bottom=px(170);
+        for(auto [key,what]:{std::pair{L"F2",L"设置"},std::pair{L"F11",L"全屏"},std::pair{L"双击",L"切换全屏"}}){
+            SIZE sz{};HGDIOBJ old=SelectObject(dc,smallFont);GetTextExtentPoint32W(dc,key,(int)wcslen(key),&sz);SelectObject(dc,old);
+            RECT cap{hx,top,hx+sz.cx+px(14),bottom};panel(dc,cap,px(8),RGB(37,44,53),RGB(58,67,78));
+            draw(dc,smallFont,RGB(220,228,236),cap,key,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+            HGDIOBJ old2=SelectObject(dc,smallFont);GetTextExtentPoint32W(dc,what,(int)wcslen(what),&sz);SelectObject(dc,old2);
+            draw(dc,smallFont,muted,{cap.right+px(6),top,cap.right+px(6)+sz.cx+px(2),bottom},what);
+            hx=cap.right+px(6)+sz.cx+px(18);
+        }
+    }
     void paint(HWND h){
         PAINTSTRUCT ps;HDC dc=BeginPaint(h,&ps);RECT c;GetClientRect(h,&c);
+        if(h==win.settings_){paintSettings(dc,c);EndPaint(h,&ps);return;}
         const auto& o=win.options_;const auto& s=win.status_;
         if(h==win.title_){
-            fill(dc,c,RGB(103,120,130));
+            fill(dc,c,RGB(70,84,94));
             RECT bar{px(1),px(1),c.right-px(1),px(titleHeight)};fill(dc,bar,surface);
             RECT accent{px(14),px(13),px(18),px(25)};pill(dc,accent,mint);
             RECT label{px(28),0,captionButton(0).left,px(titleHeight)};
@@ -230,68 +353,118 @@ struct Window::Impl {
             }
             SelectObject(dc,oldP);SelectObject(dc,oldB);
         }else if(h==win.menu_){
-            fill(dc,c,RGB(87,104,116));RECT inside=c;
+            fill(dc,c,RGB(62,74,84));RECT inside=c;
             InflateRect(&inside,-px(1),-px(1));pill(dc,inside,surface);
             for(size_t i=0;i<hit.size();++i){
                 RECT r=hit[i];bool active=(dockIds[i]==Record&&s.recording)||(dockIds[i]==Sr&&s.srActive)||(dockIds[i]==Flow&&s.flowActive)||(dockIds[i]==Mute&&o.mute);
+                const bool warn=dockIds[i]==Flow&&s.flowOverloaded;
                 // Separate capture, enhancement, audio and window actions
                 // into quiet groups; use color *and* label/state for selection.
                 if(i==2||i==4||i==7){
                     RECT rule{r.left,c.bottom/2-px(9),r.left+std::max(1,px(1)),c.bottom/2+px(9)};
-                    fill(dc,rule,RGB(66,78,89));
+                    fill(dc,rule,RGB(58,69,80));
                 }
                 bool pressed=(int)i==dockPressed&&(int)i==hover;
-                if(active||(int)i==hover){
+                if(active||warn||(int)i==hover){
                     auto over=r;InflateRect(&over,-px(3),-px(1));
-                    pill(dc,over,pressed?RGB(63,80,88):active?RGB(37,66,63):RGB(47,58,68));
+                    pill(dc,over,pressed?RGB(63,80,88):warn?RGB(78,56,30):active?RGB(33,64,58):RGB(45,55,65));
                 }
                 if(pressed)OffsetRect(&r,0,px(1));
                 std::wstring label=dockTitles[i];
                 if(dockIds[i]==Record&&s.recording)label=L"停止";
-                if(dockIds[i]==Flow&&s.flowOverloaded)label=L"过载";
+                if(warn)label=L"重试";
                 if(dockIds[i]==Mute)label=o.mute?L"已静音":(L"音量 "+std::to_wstring((int)std::lround(o.volume*100)));
                 if(dockIds[i]==Full&&win.fullscreen_)label=L"还原";
                 if(dockIds[i]==Mute && r.right-r.left<px(65))label=o.mute?L"静音":std::to_wstring((int)std::lround(o.volume*100))+L"%";
                 if(dockIds[i]==VolDown)label=L"减";
                 if(dockIds[i]==VolUp)label=L"加";
-                auto fg=active?(dockIds[i]==Record?RGB(255,161,146):mint):RGB(236,241,246);
+                auto fg=warn?RGB(255,196,128):active?(dockIds[i]==Record?RGB(255,161,146):mint):RGB(236,241,246);
                 drawGlyph(dc,dockIds[i],r,fg);
                 RECT caption=r;caption.top=r.top+px(25);
                 draw(dc,textFont,fg,caption,label,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
-
             }
         }else if(h==win.osd_){
-            fill(dc,c,RGB(25,33,39));
-            // Each metric gets its own line. In particular a long algorithm
-            // name must not push the latency value off a narrow player.
-            RECT line{px(14),px(8),c.right-px(12),px(29)};
-            draw(dc,strongFont,mint,line,s.recording?L"视频信息   /   录制中":L"视频信息");
-            line.top=px(31);line.bottom=px(52);
-            draw(dc,strongFont,RGB(244,247,249),line,s.mode);
-            line.top=px(53);line.bottom=px(74);
-            draw(dc,textFont,muted,line,L"采集 "+number(s.sourceFps)+L"   /   呈现 "+number(s.presentFps)+L"   /   其中新补帧 "+number(s.generatedFps)+L" fps");
-            line.top=px(75);line.bottom=px(96);
-            auto detail=s.algorithm.empty()?std::wstring(L"无超分 / 无补帧"):s.algorithm;
-            if(s.flowActive)detail+=L" · "+std::to_wstring(o.targetFps)+L" Hz";
-            draw(dc,textFont,muted,line,detail);
-            line.top=px(97);line.bottom=px(118);
-            draw(dc,textFont,muted,line,L"视频链路参考   "+number(s.videoDelayMs)+L" ms（非端到端）");
+            paintOsd(dc,c);
         }else if(h==empty){
-            fill(dc,c,surface);RECT line{px(18),px(10),c.right-px(12),px(34)};
-            draw(dc,strongFont,mint,line,L"CAPPLAYER   /   采集监看");
-            line.top=px(36);line.bottom=px(77);draw(dc,titleFont,RGB(242,245,249),line,L"等待视频信号");
-            line.top=px(79);line.bottom=px(131);
-            draw(dc,textFont,muted,line,s.message.empty()?L"连接采集卡，或打开设置选择视频设备。":s.message,DT_LEFT|DT_WORDBREAK);
+            paintEmpty(dc,c);
         }else if(h==toast){
-            fill(dc,c,RGB(31,42,53));InflateRect(&c,-px(10),0);draw(dc,strongFont,RGB(245,247,250),c,toastMessage,DT_CENTER|DT_WORDBREAK|DT_EDITCONTROL);
-        }else fill(dc,c,paper);
+            fill(dc,c,RGB(10,13,16));panel(dc,c,px(13),RGB(29,37,46),RGB(56,68,80));
+            RECT bar{px(10),px(15),px(14),c.bottom-px(15)};pill(dc,bar,mint);
+            RECT text=c;text.left+=px(24);text.right-=px(14);
+            // Centre one or two lines vertically.
+            RECT measure=text;HGDIOBJ old=SelectObject(dc,strongFont);
+            DrawTextW(dc,toastMessage.c_str(),(int)toastMessage.size(),&measure,DT_CENTER|DT_WORDBREAK|DT_EDITCONTROL|DT_CALCRECT|DT_NOPREFIX);
+            SelectObject(dc,old);
+            const int hgt=std::min<int>(measure.bottom-measure.top,text.bottom-text.top);
+            text.top=(c.bottom-hgt)/2;text.bottom=text.top+hgt;
+            draw(dc,strongFont,RGB(245,247,250),text,toastMessage,DT_CENTER|DT_WORDBREAK|DT_EDITCONTROL);
+        }else fill(dc,c,sBg);
         EndPaint(h,&ps);
     }
 
+    // ---------------------------------------------------------------- settings
     int fp(int v)const{return MulDiv(v,formDpi,96);}
+    RECT fr(int x,int y,int w,int h)const{return {fp(x),fp(y),fp(x+w),fp(y+h)};}
+    bool visibleOn(int p)const{return p<0||p==page;}
+    void paintSettings(HDC target,RECT c){
+        // Double-buffered: the form is repainted on every page switch.
+        HDC dc=CreateCompatibleDC(target);HBITMAP bmp=CreateCompatibleBitmap(target,c.right,c.bottom);
+        auto oldBmp=SelectObject(dc,bmp);
+        fill(dc,c,sBg);
+        fill(dc,{0,0,fp(sideW),c.bottom},sSide);
+        fill(dc,{fp(sideW),0,fp(sideW)+std::max(1,fp(1)),c.bottom},sCardLine);
+        fill(dc,{fp(cardX),fp(footerY),fp(cardX+cardW),fp(footerY)+std::max(1,fp(1))},sCardLine);
+        for(const auto& b:formBoxes){
+            if(!visibleOn(b.page))continue;
+            RECT r=fr(b.x,b.y,b.w,b.h);
+            if(b.field)panel(dc,r,fp(8),sField,focusedField==b.id?mint:sFieldLine);
+            else panel(dc,r,fp(14),sCard,sCardLine);
+        }
+        for(const auto& t:formTexts){
+            if(!visibleOn(t.page)||t.s.empty())continue;
+            RECT r=fr(t.x,t.y,t.w,t.h);
+            switch(t.style){
+            case TxTitle:draw(dc,formTitle,sText,r,t.s);break;
+            case TxSub:draw(dc,formFont,sMuted,r,t.s);break;
+            case TxHeader:draw(dc,formHeader,sText,r,t.s);break;
+            case TxLabel:draw(dc,formFont,RGB(206,214,224),r,t.s);break;
+            case TxSmall:draw(dc,formSmall,sMuted,r,t.s);break;
+            case TxNote:draw(dc,formSmall,sMuted,r,t.s,DT_LEFT|DT_WORDBREAK|DT_EDITCONTROL);break;
+            case TxStatus:{
+                RECT dot{r.left,r.top+fp(6),r.left+fp(8),r.top+fp(14)};pill(dc,dot,mint);
+                r.left+=fp(16);draw(dc,formSmall,sStatus,r,t.s,DT_LEFT|DT_WORDBREAK|DT_EDITCONTROL);break;
+            }
+            }
+        }
+        BitBlt(target,0,0,c.right,c.bottom,dc,0,0,SRCCOPY);
+        SelectObject(dc,oldBmp);DeleteObject(bmp);DeleteDC(dc);
+    }
+    void text(int x,int y,int w,int h,const std::wstring& s,TextStyle style,int id=0){
+        formTexts.push_back({page,x,y,w,h,s,style,id});
+    }
+    void setFormText(int id,const std::wstring& s){
+        for(auto& t:formTexts)if(t.id==id&&t.s!=s){
+            t.s=s;RECT r=fr(t.x,t.y,t.w,t.h);if(win.settings_)InvalidateRect(win.settings_,&r,FALSE);
+        }
+    }
+    void card(int y,int h,const wchar_t* title){
+        formBoxes.push_back({page,cardX,y,cardW,h,false,0});
+        if(title&&*title)text(innerX,y+12,innerW,24,title,TxHeader);
+    }
+    void pageHeader(const wchar_t* title,const wchar_t* subtitle){
+        text(cardX,18,cardW,32,title,TxTitle);text(cardX,52,cardW,22,subtitle,TxSub);
+    }
     void formControl(HWND c,int x,int y,int w,int h,bool strong){
-        formControls.push_back({c,x,y,w,h,strong});pages[page].push_back(c);
+        formControls.push_back({c,x,y,w,h,strong});if(page>=0)pages[page].push_back(c);
         SendMessageW(c,WM_SETFONT,(WPARAM)(strong?formStrong:formFont),TRUE);
+    }
+    void sizeCombos(){
+        for(auto& c:formControls){
+            wchar_t cls[16]{};GetClassNameW(c.h,cls,16);
+            if(wcscmp(cls,L"ComboBox")!=0)continue;
+            SendMessageW(c.h,CB_SETITEMHEIGHT,(WPARAM)-1,fp(30)-6);
+            SendMessageW(c.h,CB_SETITEMHEIGHT,0,fp(26));
+        }
     }
     void fitSettings(int physicalDpi,RECT anchor,bool center){
         // Scale this modeless tool independently: the player and the form can
@@ -306,128 +479,223 @@ struct Window::Impl {
         int ncW=frame.right-frame.left,ncH=frame.bottom-frame.top;
         const auto& work=mi.rcWork;
         // Keep Apply/Cancel on screen even on a small or high-scaling display.
-        int next=std::max(1,std::min({physicalDpi,int((work.right-work.left-ncW)*96/710),
-                                                  int((work.bottom-work.top-ncH)*96/500)}));
+        int next=std::max(1,std::min({physicalDpi,int((work.right-work.left-ncW)*96/formW),
+                                                  int((work.bottom-work.top-ncH)*96/formH)}));
         if(next!=formDpi||!formFont){
-            formDpi=next;auto old=formFont,oldStrong=formStrong;
-            formFont=makeFont(fp(14),false);formStrong=makeFont(fp(14),true);
+            formDpi=next;
+            HFONT old[]={formFont,formStrong,formSmall,formTitle,formHeader};
+            formFont=makeFont(fp(14),false);formStrong=makeFont(fp(14),true);formSmall=makeFont(fp(13),false);
+            formTitle=makeFont(fp(22),true);formHeader=makeFont(fp(15),true);
             for(auto &c:formControls){
                 SetWindowPos(c.h,nullptr,fp(c.x),fp(c.y),fp(c.w),fp(c.height),SWP_NOZORDER|SWP_NOACTIVATE);
                 SendMessageW(c.h,WM_SETFONT,(WPARAM)(c.strong?formStrong:formFont),TRUE);
             }
-            DeleteObject(old);DeleteObject(oldStrong);
+            sizeCombos();
+            for(HFONT f:old)DeleteObject(f);
+            InvalidateRect(win.settings_,nullptr,FALSE);
         }
-        int w=fp(710)+ncW,h=fp(500)+ncH;
+        int w=fp(formW)+ncW,h=fp(formH)+ncH;
         int x=center?(anchor.left+anchor.right-w)/2:anchor.left;
         int y=center?(anchor.top+anchor.bottom-h)/2:anchor.top;
         x=std::clamp(x,int(work.left),std::max<int>(work.left,work.right-w));
         y=std::clamp(y,int(work.top),std::max<int>(work.top,work.bottom-h));
         SetWindowPos(win.settings_,nullptr,x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE);
     }
-    void createButton(HWND p,const wchar_t* text,int id,int x,int y,int w,int h,bool primary=false){
-        HWND b=CreateWindowExW(0,L"BUTTON",text,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,
-            fp(x),fp(y),fp(w),fp(h),p,(HMENU)(INT_PTR)id,win.instance_,nullptr);
-        formControl(b,x,y,w,h,primary);
+    HWND button(const wchar_t* label,int id,int x,int y,int w,int h,LONG_PTR kind){
+        HWND b=CreateWindowExW(0,L"BUTTON",label,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,
+            fp(x),fp(y),fp(w),fp(h),win.settings_,(HMENU)(INT_PTR)id,win.instance_,nullptr);
+        if(b){SetWindowLongPtrW(b,GWLP_USERDATA,kind);formControl(b,x,y,w,h,(kind&0xff)==BtnPrimary);}
+        return b;
+    }
+    void toggle(int id,const wchar_t* label,int x,int y,int w){
+        toggles[id]=false;button(label,id,x,y,w,28,BtnToggle|onCard);
+    }
+    void label(const wchar_t* s,int x,int y,int w){text(x,y,w,30,s,TxLabel);}
+    HWND edit(int id,const wchar_t* initial,int x,int y,int w){
+        // Borderless edit inside a painted, rounded field (focus = accent ring).
+        formBoxes.push_back({page,x,y,w,30,true,id});
+        HWND e=CreateWindowExW(0,L"EDIT",initial,WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL,
+            fp(x+10),fp(y+5),fp(w-20),fp(20),win.settings_,(HMENU)(INT_PTR)id,win.instance_,nullptr);
+        if(e)formControl(e,x+10,y+5,w-20,20,false);
+        return e;
+    }
+    HWND combo(int id,int x,int y,int w,int dropHeight=300){
+        HWND c=CreateWindowExW(0,L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,
+            fp(x),fp(y),fp(w),fp(dropHeight),win.settings_,(HMENU)(INT_PTR)id,win.instance_,nullptr);
+        if(!c)return c;
+        // Paint the closed field ourselves so it matches the edits on every
+        // Windows release; the drop-down list is coloured via WM_CTLCOLORLISTBOX.
+        auto previous=(WNDPROC)SetWindowLongPtrW(c,GWLP_WNDPROC,(LONG_PTR)comboProc);
+        if(!comboBase)comboBase=previous;
+        formControl(c,x,y,w,dropHeight,false);
+        return c;
+    }
+    static LRESULT CALLBACK comboProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
+        auto owner=reinterpret_cast<Window*>(GetWindowLongPtrW(GetParent(h),GWLP_USERDATA));
+        if(!comboBase)return DefWindowProcW(h,msg,wp,lp);
+        if(owner&&owner->impl_){
+            auto& i=*owner->impl_;
+            switch(msg){
+            case WM_ERASEBKGND:return 1;
+            case WM_PAINT:{
+                PAINTSTRUCT ps;HDC target=BeginPaint(h,&ps);RECT c;GetClientRect(h,&c);
+                HDC dc=CreateCompatibleDC(target);HBITMAP bmp=CreateCompatibleBitmap(target,c.right,c.bottom);
+                auto oldBmp=SelectObject(dc,bmp);
+                fill(dc,c,sCard);
+                const bool hot=GetFocus()==h||SendMessageW(h,CB_GETDROPPEDSTATE,0,0);
+                panel(dc,c,i.fp(8),sField,hot?mint:sFieldLine);
+                std::wstring value;int n=(int)SendMessageW(h,CB_GETCURSEL,0,0);
+                if(n>=0){
+                    int len=(int)SendMessageW(h,CB_GETLBTEXTLEN,n,0);
+                    if(len>0){value.resize(size_t(len)+1);SendMessageW(h,CB_GETLBTEXT,n,(LPARAM)value.data());value.resize(wcslen(value.c_str()));}
+                }
+                RECT t=c;t.left+=i.fp(10);t.right-=i.fp(30);
+                draw(dc,i.formFont,IsWindowEnabled(h)?sText:sMuted,t,value);
+                const int cx=c.right-i.fp(16),cy=(c.top+c.bottom)/2,a=i.fp(4);
+                HPEN pen=CreatePen(PS_SOLID,std::max(1,i.fp(2)-1),sMuted);auto oldPen=SelectObject(dc,pen);
+                MoveToEx(dc,cx-a,cy-a/2,nullptr);LineTo(dc,cx,cy+a/2);LineTo(dc,cx+a+1,cy-a/2-1);
+                SelectObject(dc,oldPen);DeleteObject(pen);
+                BitBlt(target,0,0,c.right,c.bottom,dc,0,0,SRCCOPY);
+                SelectObject(dc,oldBmp);DeleteObject(bmp);DeleteDC(dc);
+                EndPaint(h,&ps);return 0;
+            }
+            case WM_SETFOCUS:case WM_KILLFOCUS:case CB_SETCURSEL:case CB_RESETCONTENT:case WM_ENABLE:{
+                auto r=CallWindowProcW(comboBase,h,msg,wp,lp);InvalidateRect(h,nullptr,FALSE);return r;
+            }
+            }
+        }
+        return CallWindowProcW(comboBase,h,msg,wp,lp);
     }
     bool drawButton(const DRAWITEMSTRUCT& d){
         if(d.CtlType!=ODT_BUTTON)return false;
-        int id=int(d.CtlID);
-        const bool selected=id==Apply||id==TabDev+page,pressed=(d.itemState&ODS_SELECTED)!=0;
-        RECT r=d.rcItem;fill(d.hDC,r,paper);InflateRect(&r,-fp(1),-fp(1));
-        COLORREF bg=selected?(pressed?RGB(23,68,60):RGB(35,86,75)):
-                              (pressed?RGB(192,209,211):RGB(225,232,234));
-        pill(d.hDC,r,bg);
-        if(pressed)OffsetRect(&r,0,fp(1));
-        draw(d.hDC,selected?formStrong:formFont,selected?RGB(248,253,251):ink,r,getText(d.hwndItem),DT_CENTER|DT_VCENTER|DT_SINGLELINE);
-        if((d.itemState&ODS_FOCUS)&&!(d.itemState&ODS_NOFOCUSRECT)){
-            InflateRect(&r,-fp(8),-fp(4));DrawFocusRect(d.hDC,&r);
+        const int id=int(d.CtlID);
+        const auto tag=GetWindowLongPtrW(d.hwndItem,GWLP_USERDATA);
+        const int kind=int(tag&0xff);
+        const bool pressed=(d.itemState&ODS_SELECTED)!=0,focus=(d.itemState&ODS_FOCUS)&&!(d.itemState&ODS_NOFOCUSRECT);
+        HDC dc=d.hDC;RECT r=d.rcItem;
+        fill(dc,r,kind==BtnNav?sSide:(tag&onCard)?sCard:sBg);
+        const auto label=getText(d.hwndItem);
+        if(kind==BtnNav){
+            const bool current=id==TabDev+page;
+            if(current||pressed)panel(dc,r,fp(10),current?RGB(31,38,46):RGB(24,29,35));
+            if(current)pill(dc,{r.left+fp(2),r.top+fp(10),r.left+fp(5),r.bottom-fp(10)},mint);
+            const int size=fp(18);
+            navGlyph(dc,id-TabDev,r.left+fp(16),(r.top+r.bottom-size)/2,size,std::max(1,fp(2)-(current?0:1)),current?mint:sMuted);
+            RECT t=r;t.left+=fp(46);draw(dc,current?formStrong:formFont,current?sText:RGB(178,188,200),t,label);
+            if(focus)panel(dc,r,fp(10),CLR_INVALID,RGB(90,110,120));
+        }else if(kind==BtnToggle){
+            const bool on=toggles[id];
+            RECT track{r.left+fp(1),(r.top+r.bottom)/2-fp(9),r.left+fp(37),(r.top+r.bottom)/2+fp(9)};
+            if(on)pill(dc,track,pressed?RGB(76,196,158):mint);
+            else panel(dc,track,track.bottom-track.top,pressed?RGB(48,56,66):sField,sFieldLine);
+            const int k=fp(12),ky=(track.top+track.bottom-k)/2,kx=on?track.right-fp(3)-k:track.left+fp(3);
+            pill(dc,{kx,ky,kx+k,ky+k},on?sAccentInk:RGB(176,186,198));
+            if(focus){RECT ring=track;InflateRect(&ring,fp(3),fp(3));panel(dc,ring,ring.bottom-ring.top,CLR_INVALID,RGB(150,232,204));}
+            RECT t=r;t.left=track.right+fp(12);draw(dc,formFont,sText,t,label);
+        }else{
+            const bool primary=kind==BtnPrimary;
+            const COLORREF body=primary?(pressed?RGB(76,196,158):mint):(pressed?RGB(38,45,54):RGB(46,54,65));
+            panel(dc,r,fp(10),body,primary?CLR_INVALID:sFieldLine);
+            if(focus){RECT ring=r;InflateRect(&ring,-fp(2),-fp(2));panel(dc,ring,fp(8),CLR_INVALID,primary?sAccentInk:RGB(150,232,204));}
+            draw(dc,primary?formStrong:formFont,primary?sAccentInk:sText,r,label,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
         }
         return true;
     }
-    HWND label(HWND p,const wchar_t* text,int x,int y,int w,int h,bool strong=false){
-        HWND l=CreateWindowExW(0,L"STATIC",text,WS_CHILD|WS_VISIBLE,fp(x),fp(y),fp(w),fp(h),p,nullptr,win.instance_,nullptr);
-        formControl(l,x,y,w,h,strong);return l;
-    }
-    HWND edit(HWND p,int id,const wchar_t* text,int x,int y,int w,int h){
-        HWND e=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",text,WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL,
-            fp(x),fp(y),fp(w),fp(h),p,(HMENU)(INT_PTR)id,win.instance_,nullptr);
-        formControl(e,x,y,w,h,false);return e;
-    }
-    HWND combo(HWND p,int id,int x,int y,int w,int h){
-        HWND c=CreateWindowExW(WS_EX_CLIENTEDGE,L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,
-            fp(x),fp(y),fp(w),fp(h),p,(HMENU)(INT_PTR)id,win.instance_,nullptr);
-        formControl(c,x,y,w,h,false);return c;
-    }
-    HWND checkBox(HWND p,int id,const wchar_t* text,int x,int y,int w,int h){
-        HWND c=CreateWindowExW(0,L"BUTTON",text,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,
-            fp(x),fp(y),fp(w),fp(h),p,(HMENU)(INT_PTR)id,win.instance_,nullptr);
-        formControl(c,x,y,w,h,false);return c;
-    }
     void switchPage(int next){
-        page=std::clamp(next,0,2);
-        for(int i=0;i<3;++i){
+        page=std::clamp(next,0,pageCount-1);
+        for(int i=0;i<pageCount;++i){
             for(HWND h:pages[i]) ShowWindow(h,i==page?SW_SHOW:SW_HIDE);
-            SendMessageW(ctrl(TabDev+i),WM_SETFONT,(WPARAM)(i==page?formStrong:formFont),TRUE);
+            InvalidateRect(ctrl(TabDev+i),nullptr,FALSE);
         }
+        InvalidateRect(win.settings_,nullptr,FALSE);
     }
     void createSettings(){
         RECT owner{};GetWindowRect(win.root_,&owner);
         HWND tab=CreateWindowExW(WS_EX_DLGMODALFRAME|WS_EX_CONTROLPARENT,panelClass,L"CapPlayer · 设置",
             WS_POPUP|WS_CAPTION|WS_SYSMENU|WS_CLIPCHILDREN,(owner.left+owner.right)/2,(owner.top+owner.bottom)/2,100,100,win.root_,nullptr,win.instance_,&win);
         if(!tab)return;
-        win.settings_=tab;
+        win.settings_=tab;darkCaption(tab);
+        formTexts.clear();formBoxes.clear();formControls.clear();for(auto& p:pages)p.clear();
         fitSettings(windowDpi(tab),owner,true);
-        for(int i=0;i<3;++i)createButton(tab,i==0?L"设备与配置":i==1?L"画面增强":L"声音与同步",TabDev+i,24+i*126,16,116,32,i==0);
-        createButton(tab,L"应用并关闭",Apply,478,449,116,34,true);
-        createButton(tab,L"取消",Cancel,608,449,76,34);
-        pages[0].clear(); // tab bar and footer belong to every page.
+        // Shared chrome: sidebar navigation and footer actions.
+        page=-1;
+        text(24,20,sideW-36,32,L"设置",TxTitle);
+        text(24,54,sideW-36,20,L"CapPlayer 采集卡播放器",TxSmall);
+        const wchar_t* sections[pageCount]={L"设备与配置",L"画面增强",L"画面调整",L"声音与同步"};
+        for(int i=0;i<pageCount;++i)button(sections[i],TabDev+i,12,96+i*46,sideW-24,40,BtnNav);
+        text(24,formH-40,sideW-36,20,L"本地处理 · 不联网",TxSmall);
+        text(cardX,footerY+14,300,32,L"Esc 取消  ·  Enter 应用",TxSmall);
+        button(L"取消",Cancel,cardX+cardW-196,footerY+14,88,32,BtnSecondary);
+        button(L"应用并关闭",Apply,cardX+cardW-100,footerY+14,100,32,BtnPrimary);
+
         page=0;
-        label(tab,L"信号源",24,66,170,30,true);
-        label(tab,L"视频设备",24,107,90,24);combo(tab,Dev,128,102,550,300);
-        label(tab,L"采集模式",24,148,90,24);combo(tab,Mode,128,143,550,300);
-        label(tab,L"配置档名",24,189,90,24);edit(tab,Profile,L"默认",128,184,258,29);
+        pageHeader(L"设备与配置",L"选择采集卡、输入模式和 HDMI 源档案。");
+        card(88,210,L"信号源");
+        label(L"视频设备",innerX,132,90);combo(Dev,fieldX,132,innerX+innerW-fieldX);
+        label(L"采集模式",innerX,170,90);combo(Mode,fieldX,170,innerX+innerW-fieldX);
+        label(L"配置档名",innerX,208,90);edit(Profile,L"默认",fieldX,208,196);
         SendMessageW(ctrl(Profile),EM_SETLIMITTEXT,64,0);
-        createButton(tab,L"切换 / 新建档",SwitchProfile,401,183,130,32);
-        createButton(tab,L"刷新设备",Rescan,550,183,128,32);
-        label(tab,L"采集设备会自动匹配并恢复上次的配置。若只更换同一张采集卡背后的 HDMI 源，驱动可能无法识别；请手动切换档名（如 Switch、电视盒子）。",24,234,650,64);
-        checkBox(tab,Osd,L"悬停控件时显示视频信息",24,307,295,30);
-        checkBox(tab,Info,L"常显视频信息（不展开工具栏）",330,307,348,30);
-        createButton(tab,L"保存目录…",Folder,24,373,119,32);
-        label(tab,L"截图和录制保存在所选目录；首次保存时询问。",158,380,508,35);
+        button(L"切换 / 新建档",SwitchProfile,fieldX+206,207,124,32,BtnSecondary|onCard);
+        button(L"刷新设备",Rescan,innerX+innerW-104,207,104,32,BtnSecondary|onCard);
+        text(innerX,248,innerW,40,L"采集设备会自动匹配并恢复上次的配置。若只更换同一张采集卡背后的 HDMI 源，驱动可能无法区分；请手动切换档名（如 Switch、电视盒子）。",TxNote);
+        card(310,110,L"视频信息");
+        toggle(Osd,L"悬停控件时显示视频信息",innerX,350,innerW);
+        toggle(Info,L"常显视频信息（不展开工具栏）",innerX,380,innerW);
+        card(432,68,nullptr);
+        text(innerX,444,380,24,L"截图与录制",TxHeader);
+        text(innerX,468,400,20,L"保存在所选本地目录；首次保存时询问，之后按时间戳命名。",TxSmall);
+        button(L"保存目录…",Folder,innerX+innerW-104,450,104,32,BtnSecondary|onCard);
+
         page=1;
-        label(tab,L"实时画质",24,66,170,30,true);
-        label(tab,L"超分辨率",24,106,84,24);combo(tab,Quality,117,101,221,300);
-        label(tab,L"补帧目标",369,106,83,24);HWND t=combo(tab,Target,454,101,224,300);
-        for(auto v:{L"关闭",L"60 Hz",L"120 Hz",L"144 Hz",L"240 Hz"})item(t,v);
-        SetWindowLongPtrW(label(tab,L"",24,136,654,23),GWLP_ID,QualityNote);
-        label(tab,L"补帧算法",24,166,84,24);HWND fg=combo(tab,FgBackend,117,161,221,180);
+        pageHeader(L"画面增强",L"超分辨率与补帧都在本机实时运行，新档案默认关闭。");
+        card(88,124,L"超分辨率");
+        label(L"算法",innerX,132,90);combo(Quality,fieldX,132,innerX+innerW-fieldX);
+        text(innerX,170,innerW,36,L"",TxNote,QualityNote);
+        card(224,186,L"补帧");
+        label(L"补帧算法",innerX,268,90);HWND fg=combo(FgBackend,fieldX,268,innerX+innerW-fieldX,180);
         item(fg,L"FlowFuse · 块匹配光流");item(fg,L"RIFE 4.26 · 本地 DirectML");
-        label(tab,L"前视约 1 帧（30 fps：33 ms）＋计算时间。RIFE 离线完整版已含模型；轻量版需另装。",355,156,325,42);
-        checkBox(tab,AutoCrop,L"自动去黑边",24,200,142,26);
-        checkBox(tab,Raw,L"原始画面（不裁切）",172,200,178,26);
-        checkBox(tab,Pixel,L"整数倍缩放",359,200,133,26);
-        checkBox(tab,Cover,L"等比铺满（可裁边）",495,200,184,26);
-        label(tab,L"裁切微调（像素）：正值向内收，负值退回检测边界之外。",24,249,650,22);
-        const wchar_t* edges[]={L"左",L"上",L"右",L"下"};
-        for(int i=0;i<4;++i){label(tab,edges[i],24+i*157,289,34,25);edit(tab,Left+i,L"0",63+i*157,284,96,28);}
-        label(tab,L"色彩微调",24,335,166,23,true);
-        checkBox(tab,EdgeAA,L"平滑斜边（仅 1:1；原画 / 整数缩放除外）",230,330,448,30);
-        label(tab,L"亮度",24,381,63,27);edit(tab,Brightness,L"0.00",87,376,87,28);
-        label(tab,L"对比度",226,381,75,27);edit(tab,Contrast,L"1.00",302,376,87,28);
-        label(tab,L"伽马",449,381,55,27);edit(tab,Gamma,L"1.00",511,376,87,28);
+        label(L"目标刷新率",innerX,306,90);HWND t=combo(Target,fieldX,306,200);
+        for(auto v:{L"关闭",L"60 Hz",L"120 Hz",L"144 Hz",L"240 Hz"})item(t,v);
+        text(fieldX+214,306,innerX+innerW-fieldX-214,30,L"实际不超过显示器刷新率",TxSmall);
+        text(innerX,346,innerW,58,L"前视约 1 帧（30 fps 时约 33 ms）＋计算时间。RIFE 离线完整版已含模型；推理跟不上或组件缺失时自动改用 FlowFuse 并提示。过载暂停后点底栏「重试」即可再次开启。",TxNote);
+
         page=2;
-        label(tab,L"监听与同步",24,66,170,30,true);
-        label(tab,L"采集音频",24,110,90,25);combo(tab,Input,128,106,550,300);
-        label(tab,L"播放设备",24,154,90,25);combo(tab,Output,128,149,550,300);
-        checkBox(tab,Exclusive,L"WASAPI 独占播放",24,205,195,27);
-        checkBox(tab,Level,L"响度均衡",241,205,143,27);
-        checkBox(tab,Night,L"夜间动态压缩",400,205,179,27);
-        label(tab,L"音量（%）",24,262,105,25);edit(tab,Volume,L"45",134,258,68,28);
-        label(tab,L"手动同步微调（ms）",290,262,175,25);edit(tab,Delay,L"0",468,258,76,28);
-        label(tab,L"自动补偿基于视频链路的延迟估计，不是端到端测量。正值增加音频延时，负值减少已有补偿，最低为 0 ms。",24,316,655,56);
-        HWND st=label(tab,L"",24,385,650,44);SetWindowLongPtrW(st,GWLP_ID,AudioState);
-        syncForm();switchPage(0);
+        pageHeader(L"画面调整",L"显示方式、裁切微调与色彩。按 O 可随时对比原画。");
+        card(88,146,L"显示方式");
+        toggle(AutoCrop,L"自动去黑边",innerX,132,264);toggle(Raw,L"原始画面（不裁切）",innerX+276,132,innerW-276);
+        toggle(Pixel,L"整数倍缩放",innerX,162,264);toggle(Cover,L"等比铺满（可裁边）",innerX+276,162,innerW-276);
+        toggle(EdgeAA,L"平滑斜边（仅 1:1；原画 / 整数缩放除外）",innerX,192,innerW);
+        card(246,112,L"裁切微调（像素）");
+        text(innerX,282,innerW,22,L"正值向内收，负值退回检测边界之外。",TxSmall);
+        const wchar_t* edges[]={L"左",L"上",L"右",L"下"};
+        for(int i=0;i<4;++i){label(edges[i],innerX+i*136,312,26);edit(Left+i,L"0",innerX+28+i*136,312,100);}
+        card(370,90,L"色彩");
+        const wchar_t* tones[]={L"亮度",L"对比度",L"伽马"};const int toneIds[]={Brightness,Contrast,Gamma};
+        const wchar_t* toneDefaults[]={L"0.00",L"1.00",L"1.00"};
+        for(int i=0;i<3;++i){label(tones[i],innerX+i*184,414,56);edit(toneIds[i],toneDefaults[i],innerX+58+i*184,414,104);}
+
+        page=3;
+        pageHeader(L"声音与同步",L"监听设备、音频处理与声画同步。");
+        card(88,128,L"设备");
+        label(L"采集音频",innerX,132,90);combo(Input,fieldX,132,innerX+innerW-fieldX);
+        label(L"播放设备",innerX,170,90);combo(Output,fieldX,170,innerX+innerW-fieldX);
+        card(228,86,L"处理");
+        toggle(Exclusive,L"WASAPI 独占播放",innerX,270,186);
+        toggle(Level,L"响度均衡",innerX+196,270,150);
+        toggle(Night,L"夜间动态压缩",innerX+356,270,innerW-356);
+        card(326,132,L"音量与同步");
+        label(L"音量（%）",innerX,368,84);edit(Volume,L"45",innerX+86,368,84);
+        label(L"手动同步微调（ms）",innerX+196,368,150);edit(Delay,L"0",innerX+350,368,90);
+        text(innerX,408,innerW,40,L"自动补偿基于视频链路的延迟估计，不是端到端测量。正值增加音频延时，负值减少已有补偿，最低为 0 ms。",TxNote);
+        text(cardX+4,468,cardW-8,44,L"",TxStatus,AudioState);
+        sizeCombos();
+        page=0;syncForm();switchPage(0);
     }
+    void setToggle(int id,bool value){
+        toggles[id]=value;if(HWND h=ctrl(id))InvalidateRect(h,nullptr,FALSE);
+    }
+    bool toggled(int id){return toggles[id];}
+    static bool isToggle(int id){return std::find(std::begin(toggleIds),std::end(toggleIds),id)!=std::end(toggleIds);}
     void syncModes(){
         HWND h=ctrl(Mode);if(!h)return;
         SendMessageW(h,CB_RESETCONTENT,0,0);item(h,L"自动（优先适合游玩的模式）");
@@ -436,16 +704,15 @@ struct Window::Impl {
     void updateQualityNote(){
         HWND q=ctrl(Quality);
         const int id=(int)SendMessageW(q,CB_GETITEMDATA,selected(q),0);
-        setText(ctrl(QualityNote),id==sr::Dlss5Experiment
-            ? L"DLSS 5 实验模式：本版未集成神经渲染运行库；不执行超分，不加载第三方 DLL。"
-            : id==sr::Nis ? L"NVIDIA Image Scaling 1.0.3：方向滤波放大及锐化，非 AI；原生尺寸旁路。"
+        setFormText(QualityNote,
+              id==sr::Nis ? L"NVIDIA Image Scaling 1.0.3：方向滤波放大及锐化，非 AI；原生尺寸旁路。"
             : id==sr::Fsr1 ? L"AMD FSR 1.0：空间超分（EASU + RCAS），仅放大时运行；不生成中间帧。"
             : id==sr::Off ? L"超分已关闭；原生分辨率可在视频信息中核对。"
             : L"EdgeNet 2×：本地轻量神经网络，仅在放大时运行。");
     }
     void syncQuality(){
         HWND q=ctrl(Quality);SendMessageW(q,CB_RESETCONTENT,0,0);
-        const wchar_t* names[]={L"关闭",L"EdgeNet 2× · 均衡",L"EdgeNet 2× · 质量",L"AMD FSR 1.0 · EASU + RCAS",L"NVIDIA DLSS 5 · 实验（未运行）",L"NVIDIA Image Scaling · NIS"};
+        const wchar_t* names[]={L"关闭",L"EdgeNet 2× · 均衡",L"EdgeNet 2× · 质量",L"AMD FSR 1.0 · EASU + RCAS",L"",L"NVIDIA Image Scaling · NIS"};
         int want=win.options_.superResolution?win.options_.srQuality:sr::Off;
         for(int id=sr::Off;id<=sr::Nis;++id){
             if(!sr::offered(win.vendor_,id))continue;
@@ -460,17 +727,17 @@ struct Window::Impl {
         sync=true;
         const auto& o=win.options_;
         fillList(ctrl(Dev),win.devices_,o.deviceId,L"自动选择视频设备");syncModes();
-        setText(ctrl(Profile),o.profile);check(ctrl(Osd),o.showOsd);check(ctrl(Info),o.persistentInfo);check(ctrl(EdgeAA),o.edgeAA);
+        setText(ctrl(Profile),o.profile);setToggle(Osd,o.showOsd);setToggle(Info,o.persistentInfo);setToggle(EdgeAA,o.edgeAA);
         syncQuality();choose(ctrl(FgBackend),o.rife?1:0);
         choose(ctrl(Target),!o.frameGeneration?0:o.targetFps==60?1:o.targetFps==144?3:o.targetFps==240?4:2);
-        check(ctrl(AutoCrop),o.autoCrop);check(ctrl(Raw),o.original);check(ctrl(Pixel),o.integerScale);check(ctrl(Cover),o.cover);
+        setToggle(AutoCrop,o.autoCrop);setToggle(Raw,o.original);setToggle(Pixel,o.integerScale);setToggle(Cover,o.cover);
         setText(ctrl(Left),std::to_wstring(o.cropLeft));setText(ctrl(Top),std::to_wstring(o.cropTop));
         setText(ctrl(Right),std::to_wstring(o.cropRight));setText(ctrl(Bottom),std::to_wstring(o.cropBottom));
         setText(ctrl(Brightness),number(o.brightness,2));setText(ctrl(Contrast),number(o.contrast,2));setText(ctrl(Gamma),number(o.gamma,2));
         fillList(ctrl(Input),inputs,o.inputId,L"自动匹配采集卡（未匹配则静音）");fillList(ctrl(Output),outputs,o.outputId,L"系统默认播放设备");
-        check(ctrl(Exclusive),o.exclusiveAudio);check(ctrl(Level),o.leveling);check(ctrl(Night),o.nightMode);
+        setToggle(Exclusive,o.exclusiveAudio);setToggle(Level,o.leveling);setToggle(Night,o.nightMode);
         setText(ctrl(Volume),std::to_wstring((int)std::lround(100*o.volume)));setText(ctrl(Delay),std::to_wstring(o.audioDelayMs));
-        setText(ctrl(AudioState),win.status_.audioMessage);
+        setFormText(AudioState,win.status_.audioMessage);
         sync=false;
     }
     void selectDevice(bool changedDevice){
@@ -485,7 +752,7 @@ struct Window::Impl {
         bool parsed=end!=str.c_str();
         while(*end&&std::iswspace(*end))++end;
         if(parsed&&!*end&&std::isfinite(value)&&value>=minimum&&value<=maximum&&(!integer||value==std::trunc(value)))return true;
-        switchPage(id==Volume||id==Delay?2:1);SetFocus(ctrl(id));SendMessageW(ctrl(id),EM_SETSEL,0,-1);
+        switchPage(id==Volume||id==Delay?3:2);SetFocus(ctrl(id));SendMessageW(ctrl(id),EM_SETSEL,0,-1);
         auto msg=L"请输入有效数值，范围 "+number(minimum,integer?0:2)+L" 至 "+number(maximum,integer?0:2)+L"。";
         MessageBoxW(win.settings_,msg.c_str(),L"参数无效",MB_OK|MB_ICONINFORMATION);return false;
     }
@@ -496,12 +763,12 @@ struct Window::Impl {
             switchPage(0);MessageBoxW(win.settings_,L"请先点击“切换 / 新建档”，再编辑此档的设置。",L"配置档",MB_OK);return false;
         }
         int mode=selected(ctrl(Mode))-1;next.modeIndex=mode>=0&&(size_t)mode<modes.size()?modes[mode].first:-1;
-        next.showOsd=checked(ctrl(Osd));next.persistentInfo=checked(ctrl(Info));next.edgeAA=checked(ctrl(EdgeAA));
+        next.showOsd=toggled(Osd);next.persistentInfo=toggled(Info);next.edgeAA=toggled(EdgeAA);
         int q=(int)SendMessageW(ctrl(Quality),CB_GETITEMDATA,selected(ctrl(Quality)),0),t=selected(ctrl(Target));int targets[]={0,60,120,144,240};
         next.superResolution=q>0 && sr::offered(win.vendor_,q);if(next.superResolution)next.srQuality=q;
         next.rife=selected(ctrl(FgBackend))==1;
         next.frameGeneration=t>0;if(t>0&&t<5)next.targetFps=targets[t];
-        next.autoCrop=checked(ctrl(AutoCrop));next.original=checked(ctrl(Raw));next.integerScale=checked(ctrl(Pixel));next.cover=checked(ctrl(Cover));
+        next.autoCrop=toggled(AutoCrop);next.original=toggled(Raw);next.integerScale=toggled(Pixel);next.cover=toggled(Cover);
         double val;
         int* edges[]={&next.cropLeft,&next.cropTop,&next.cropRight,&next.cropBottom};
         for(int i=0;i<4;++i){if(!readNumber(Left+i,-8192,8192,val,true))return false;*edges[i]=(int)val;}
@@ -512,11 +779,15 @@ struct Window::Impl {
         if(!readNumber(Gamma,.5,2,val,false))return false;
         next.gamma=(float)val;
         next.inputId=selectedId(ctrl(Input),inputs);next.outputId=selectedId(ctrl(Output),outputs);
-        next.exclusiveAudio=checked(ctrl(Exclusive));next.leveling=checked(ctrl(Level));next.nightMode=checked(ctrl(Night));
+        next.exclusiveAudio=toggled(Exclusive);next.leveling=toggled(Level);next.nightMode=toggled(Night);
         if(!readNumber(Volume,0,100,val,true))return false;
         next.volume=(float)(val/100);
         if(!readNumber(Delay,-500,500,val,true))return false;
-        next.audioDelayMs=(int)val;win.setOptions(next);win.notify(Action::ApplyOptions);return true;
+        next.audioDelayMs=(int)val;win.setOptions(next);win.notify(Action::ApplyOptions);
+        // Applying with interpolation on is also an explicit request to leave
+        // an overload pause, even when no FG setting itself changed.
+        if(next.frameGeneration&&win.status_.flowOverloaded)win.notify(Action::RetryFrameGeneration);
+        return true;
     }
     // Hit-test in screen pixels, including the dock's visible portion outside
     // the player. A hidden dock may only be awakened from *inside* the player.
@@ -580,13 +851,32 @@ struct Window::Impl {
     }
     void command(int id,int event){
         auto& o=win.options_;
+        if(id>=Dev && id<TabDev && win.settings_){
+            // Field focus ring around borderless edits.
+            if(event==EN_SETFOCUS||event==EN_KILLFOCUS){
+                for(const auto& b:formBoxes)if(b.id==id){
+                    focusedField=event==EN_SETFOCUS?id:(focusedField==id?0:focusedField);
+                    RECT r=fr(b.x-2,b.y-2,b.w+4,b.h+4);InvalidateRect(win.settings_,&r,FALSE);
+                }
+                return;
+            }
+            if(event==CBN_SELCHANGE||event==CBN_CLOSEUP||event==CBN_DROPDOWN)
+                if(HWND c=ctrl(id))InvalidateRect(c,nullptr,FALSE);
+        }
+        // A fast second click on an owner-drawn button arrives as BN_DOUBLECLICKED.
+        if(isToggle(id)){if(win.settings_&&(event==BN_CLICKED||event==BN_DOUBLECLICKED))setToggle(id,!toggles[id]);return;}
         if(id!=Dev && id!=Quality && event!=BN_CLICKED)return;
         switch(id){
         case Shot:win.notify(Action::Snapshot);break;
         case Record:win.notify(Action::ToggleRecord);break;
-        case Sr:o.superResolution=!o.superResolution;win.notify(Action::ToggleSuperResolution);
-            if(o.superResolution&&o.srQuality==sr::Dlss5Experiment)win.presentMessage(L"DLSS 5 实验模式：尚未接入运行库，超分未运行。");break;
-        case Flow:o.frameGeneration=!o.frameGeneration;win.notify(Action::ToggleFrameGeneration);break;
+        case Sr:o.superResolution=!o.superResolution;win.notify(Action::ToggleSuperResolution);break;
+        case Flow:
+            // While paused by overload, the button reads "重试": one click
+            // resumes. It must not silently become "off".
+            if(o.frameGeneration&&win.status_.flowOverloaded){
+                win.notify(Action::RetryFrameGeneration);win.presentMessage(L"正在重新开启补帧…");
+            }else {o.frameGeneration=!o.frameGeneration;win.notify(Action::ToggleFrameGeneration);}
+            break;
         case Mute:o.mute=!o.mute;win.notify(Action::ToggleMute);break;
         case VolDown:case VolUp:o.volume=std::clamp(o.volume+(id==VolUp?.05f:-.05f),0.f,1.f);win.notify(Action::ApplyOptions);break;
         case Original:o.original=!o.original;win.notify(Action::ApplyOptions);win.presentMessage(o.original?L"原始画面 · 已绕过裁切":L"已恢复配置档裁切");break;
@@ -598,10 +888,9 @@ struct Window::Impl {
         case Folder:win.notify(Action::ChooseFolder);break;
         case Quality:if(!sync&&event==CBN_SELCHANGE)updateQualityNote();break;
         case Apply:if(!applyForm())return;
-            if(o.superResolution&&o.srQuality==sr::Dlss5Experiment)win.presentMessage(L"已选择 DLSS 5 实验模式；本版未运行 DLSS，超分关闭。");
             [[fallthrough]];
         case Cancel:ShowWindow(win.settings_,SW_HIDE);SetFocus(win.root_);break;
-        case TabDev:case TabVideo:case TabAudio:switchPage(id-TabDev);break;
+        case TabDev:case TabVideo:case TabPicture:case TabAudio:switchPage(id-TabDev);break;
         default:return;
         }
         checkLeave();
@@ -621,8 +910,8 @@ struct Window::Impl {
         if(!tooltip)return;
         SendMessageW(tooltip,TTM_SETMAXTIPWIDTH,0,240);
         static const wchar_t* tips[]={L"将当前画面保存为 PNG（不含 OSD）",L"录制原始游玩片段（再次点击停止）",
-            L"开关配置档选定的超分算法（仅放大时生效）",L"光流补帧：关闭或选择目标刷新率",L"静音/取消静音",L"减小音量",
-            L"增大音量",L"全屏游玩（F11）",L"视频、裁切、音频与同步设置"};
+            L"开关配置档选定的超分算法（仅放大时生效）",L"开关补帧；过载暂停时点击重试",L"静音/取消静音",L"减小音量",
+            L"增大音量",L"全屏游玩（F11）",L"视频、裁切、音频与同步设置（F2）"};
         for(size_t k=0;k<std::size(dockIds);++k){
             TOOLINFOW ti{}; ti.cbSize=sizeof(ti);ti.uFlags=TTF_SUBCLASS;
             ti.hwnd=win.menu_;ti.uId=dockIds[k];ti.rect=hit[k];ti.lpszText=const_cast<wchar_t*>(tips[k]);
@@ -686,10 +975,10 @@ void Window::layout(){
     if(!w||!h)return;
     const auto px=[&](int a){return impl_->px(a);};
     SetWindowPos(video_,HWND_BOTTOM,0,0,w,h,SWP_NOACTIVATE);
-    int ow=std::max(1,std::min(w-px(24),px(470))), oh=px(122);
+    int ow=std::max(1,std::min(w-px(24),px(480))), oh=px(136);
     SetWindowPos(osd_,HWND_TOP,px(12),px(titleHeight+8),ow,oh,SWP_NOACTIVATE);
     roundRegion(osd_,ow,oh,px(13));
-    int ew=std::max(1,std::min(w-px(18),px(440))), eh=std::min(h,px(142));
+    int ew=std::max(1,std::min(w-px(18),px(470))), eh=std::min(h,px(184));
     SetWindowPos(impl_->empty,HWND_TOP,(w-ew)/2,std::max(0,(h-eh)/2-px(14)),ew,eh,SWP_NOACTIVATE);
     roundRegion(impl_->empty,ew,eh,px(18));
     SetWindowPos(title_,HWND_TOP,0,0,w,h,SWP_NOACTIVATE);
@@ -742,7 +1031,7 @@ void Window::setStatus(const Status&s){
     if(changedState){impl_->updateVisibility();InvalidateRect(impl_->empty,nullptr,FALSE);}
     if(changedDock)InvalidateRect(menu_,nullptr,FALSE);
     if(IsWindowVisible(osd_))InvalidateRect(osd_,nullptr,FALSE);
-    if(audioChange&&settings_)setText(impl_->ctrl(AudioState),s.audioMessage);
+    if(audioChange&&settings_)impl_->setFormText(AudioState,s.audioMessage);
 }
 void Window::setDevices(const Devices& d){
     devices_=d;if(settings_)fillList(impl_->ctrl(Dev),d,options_.deviceId,L"自动选择视频设备");
@@ -920,7 +1209,10 @@ LRESULT CALLBACK Window::panelProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     case WM_ERASEBKGND:return 1;
     case WM_DRAWITEM:if(h==self->settings_&&lp&&i.drawButton(*(DRAWITEMSTRUCT*)lp))return TRUE;break;
     case WM_CTLCOLORSTATIC:case WM_CTLCOLORBTN:
-        if(h==self->settings_){SetBkColor((HDC)wp,paper);SetTextColor((HDC)wp,ink);return (LRESULT)i.pageBrush;}break;
+        if(h==self->settings_){SetBkColor((HDC)wp,sBg);SetTextColor((HDC)wp,sText);return (LRESULT)i.bgBrush;}break;
+    case WM_CTLCOLOREDIT:case WM_CTLCOLORLISTBOX:
+        // Edits sit inside painted fields; the combo drop-down list matches.
+        if(h==self->settings_){SetBkColor((HDC)wp,sField);SetTextColor((HDC)wp,sText);return (LRESULT)i.fieldBrush;}break;
     case WM_COMMAND:
         if(h==self->settings_){if(LOWORD(wp)==IDCANCEL)i.command(Cancel,0);else if(LOWORD(wp)==IDOK)i.command(Apply,0);else i.command(LOWORD(wp),HIWORD(wp));return 0;}break;
     case WM_CLOSE:if(h==self->settings_){i.command(Cancel,0);return 0;}break;
