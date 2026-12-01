@@ -21,13 +21,22 @@ Target amd64-unicode
 !else
 !define PACKAGE "AMD-Intel"
 !endif
+!ifdef CAPPLAYER_LOCAL_AI_NR
+!define PACKAGE_FILE "${PACKAGE}-local"
+!else
+!define PACKAGE_FILE "${PACKAGE}"
+!endif
 Name "CapPlayer ${VERSION} (${PACKAGE})"
-OutFile "${DIST}\CapPlayer-${VERSION}-${PACKAGE}-x64-setup.exe"
+OutFile "${DIST}\CapPlayer-${VERSION}-${PACKAGE_FILE}-x64-setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\CapPlayer"
 RequestExecutionLevel user
 ; Solid compression buffers the whole payload in a temp file; large packages
 ; can build non-solid with -DNONSOLID when the temp volume is small.
-!ifdef NONSOLID
+!ifdef CAPPLAYER_LOCAL_AI_NR
+; Local NR trees include ~1 GB of model/worker files. Fast non-solid compression
+; keeps local builds usable and avoids a single multi-GB temporary data block.
+SetCompressor zlib
+!else ifdef NONSOLID
 SetCompressor lzma
 !else
 SetCompressor /SOLID lzma
@@ -61,6 +70,8 @@ FunctionEnd
 
 ; Files of the 0.1.x D3D11 player that the 0.2 engine no longer uses.
 !macro RemoveLegacy
+  ; FSR frame generation was removed from the UI and is no longer shipped.
+  Delete "$INSTDIR\runtime_local\amd\fidelityfx\amd_fidelityfx_framegeneration_dx12.dll"
   Delete "$INSTDIR\runtime\rife-bundled\onnxruntime.dll"
   Delete "$INSTDIR\runtime\rife-bundled\onnxruntime_providers_shared.dll"
   Delete "$INSTDIR\runtime\rife-bundled\DirectML.dll"

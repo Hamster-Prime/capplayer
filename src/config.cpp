@@ -1,4 +1,5 @@
 #include "config.h"
+#include "frame_generation.h"
 #include "veyra/engine/PresetStore.h"
 #include <shlobj.h>
 #include <algorithm>
@@ -106,6 +107,7 @@ capui::Options Config::load(const std::wstring& id,std::wstring name)const{
     s.dlssgLite=k.number(L"DlssgLite",s.dlssgLite,0,1)!=0;
     s.vfgAutoRegulate=k.number(L"VfgAutoRegulate",s.vfgAutoRegulate,0,1)!=0;
     s.fgStrictAdmission=k.number(L"FgStrictAdmission",s.fgStrictAdmission,0,1)!=0;
+    capplayer::normalizeFrameGeneration(s);
     return o;
 }
 bool Config::save(const capui::Options& o)const{
@@ -140,6 +142,8 @@ bool Config::save(const capui::Options& o)const{
     std::error_code ec;std::filesystem::create_directories(presetFile(o.deviceId,n).parent_path(),ec);
     veyra::engine::PresetStore store(presetFile(o.deviceId,n));
     store.load();
-    return store.put(kPresetName,o.settings,true)&&ok;
+    auto settings=o.settings;
+    capplayer::normalizeFrameGeneration(settings);
+    return store.put(kPresetName,settings,true)&&ok;
 }
 }

@@ -3,7 +3,7 @@ from pathlib import Path
 from zipfile import ZipFile,ZIP_DEFLATED
 root=Path(__file__).resolve().parents[1]
 dst=root/'dist';dst.mkdir(exist_ok=True)
-include=['src','veyra','docs','tests','notices','packaging','cmake','tools','CMakeLists.txt','README.md','LICENSE','.gitignore','.gitattributes']
+include=['src','veyra','shaders','docs','tests','notices','packaging','cmake','tools','.github/workflows','CMakeLists.txt','README.md','LICENSE','.gitignore','.gitattributes']
 with ZipFile(dst/'CapPlayer-0.2.0-source.zip','w',compression=ZIP_DEFLATED) as z:
     for part in include:
         path=root/part

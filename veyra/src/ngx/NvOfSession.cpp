@@ -8,8 +8,10 @@
 #include <nvOpticalFlowCommon.h>
 #include <nvOpticalFlowD3D12.h>
 
+#include <bit>
 #include <format>
 #include <memory>
+#include <type_traits>
 
 #include "veyra/Log.h"
 
@@ -17,20 +19,45 @@ namespace veyra::ngx {
 
 using NvOfHandleT = NvOFHandle;
 using NvOfBufferT = NvOFGPUBufferHandle;
-using PFN_NvOFAPICreateInstanceD3D12Local = NV_OF_STATUS(NVOFAPI*)(uint32_t, NV_OF_D3D12_API_FUNCTION_LIST*);
-
 struct NvOfSession::FnList {
     NV_OF_D3D12_API_FUNCTION_LIST list{};
-    PFN_NvOFAPICreateInstanceD3D12Local createInstance = nullptr;
+    Status load(HMODULE dll) {
+        const auto query=std::bit_cast<decltype(&NvOFGetMaxSupportedApiVersion)>(GetProcAddress(dll,"NvOFGetMaxSupportedApiVersion"));
+        const auto create=std::bit_cast<decltype(&NvOFAPICreateInstanceD3D12)>(GetProcAddress(dll,"NvOFAPICreateInstanceD3D12"));
+        if(!query||!create)return Status::MissingExport;
+        uint32_t maxVersion=0;
+        const auto result=query(&maxVersion);
+        log::info("nvof-session",std::format("maxApiVersion status={} version=0x{:X}",int(result),maxVersion));
+        if(result!=NV_OF_SUCCESS||maxVersion<NV_OF_API_VERSION)return Status::DeviceFailure;
+        // Request exactly the ABI we compiled with, even on a newer driver.
+        const auto st=create(NV_OF_API_VERSION,&list);
+        if(st!=NV_OF_SUCCESS)return Status::DeviceFailure;
+        return list.nvCreateOpticalFlowD3D12&&list.nvOFGetCaps&&list.nvOFInit&&list.nvOFExecuteD3D12&&
+            list.nvOFRegisterResourceD3D12&&list.nvOFUnregisterResourceD3D12&&list.nvOFDestroy
+            ?Status::Ok:Status::MissingExport;
+    }
 };
-
-namespace {
-using PFN_NvOFGetMaxSupportedApiVersion = NV_OF_STATUS(NVOFAPI*)(uint32_t*);
-} // namespace
 
 NvOfSession::~NvOfSession()
 {
     shutdown();
+}
+
+bool NvOfSession::deviceSupported(ID3D12Device* device)
+{
+    if(!device)return false;
+    const std::unique_ptr<std::remove_pointer_t<HMODULE>,decltype(&FreeLibrary)> dll(
+        LoadLibraryExW(L"nvofapi64.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32),&FreeLibrary);
+    if(!dll)return false;
+    FnList api;
+    if(api.load(dll.get())!=Status::Ok)return false;
+    NvOFHandle of=nullptr;
+    const auto created=api.list.nvCreateOpticalFlowD3D12(device,&of);
+    if(created!=NV_OF_SUCCESS||!of){if(of)api.list.nvOFDestroy(of);return false;}
+    uint32_t count=0;
+    const auto st=api.list.nvOFGetCaps(of,NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES,nullptr,&count);
+    api.list.nvOFDestroy(of);
+    return st==NV_OF_SUCCESS&&count>0;
 }
 
 bool NvOfSession::initialize(ID3D12Device* device,
@@ -57,7 +84,7 @@ bool NvOfSession::initialize(ID3D12Device* device,
         status = Status::InvalidArgument;
         return false;
     }
-    if (initialized_) {
+    if (dll_) {
         shutdown();
     }
     inFence_ = desc.inFence;
@@ -70,38 +97,10 @@ bool NvOfSession::initialize(ID3D12Device* device,
         status = Status::LoadLibraryFailure;
         return false;
     }
-    auto getMaxVer = reinterpret_cast<PFN_NvOFGetMaxSupportedApiVersion>(
-        GetProcAddress(static_cast<HMODULE>(dll_), "NvOFGetMaxSupportedApiVersion"));
-    if (getMaxVer == nullptr) {
-        log::error("nvof-session", "NvOFGetMaxSupportedApiVersion export missing");
-        status = Status::MissingExport;
-        return false;
-    }
-    uint32_t maxVer = 0;
-    const NV_OF_STATUS vst = getMaxVer(&maxVer);
-    log::info("nvof-session", std::format("maxApiVersion status={} version=0x{:X}",
-        static_cast<int>(vst), maxVer));
-    if (vst != NV_OF_SUCCESS) {
-        log::error("nvof-session", std::format("GetMaxSupportedApiVersion failed status={}", int(vst)));
-        status = Status::DeviceFailure;
-        return false;
-    }
-
     fn_ = new FnList();
-    fn_->createInstance = reinterpret_cast<PFN_NvOFAPICreateInstanceD3D12Local>(
-        GetProcAddress(static_cast<HMODULE>(dll_), "NvOFAPICreateInstanceD3D12"));
-    if (fn_->createInstance == nullptr) {
-        log::error("nvof-session", "NvOFAPICreateInstanceD3D12 export missing");
-        status = Status::MissingExport;
-        return false;
-    }
-    const NV_OF_STATUS ist = fn_->createInstance(maxVer, &fn_->list);
-    log::info("nvof-session", std::format("CreateInstanceD3D12 status={}", static_cast<int>(ist)));
-    if (ist != NV_OF_SUCCESS || fn_->list.nvCreateOpticalFlowD3D12 == nullptr ||
-        fn_->list.nvOFInit == nullptr || fn_->list.nvOFExecuteD3D12 == nullptr ||
-        fn_->list.nvOFRegisterResourceD3D12 == nullptr || fn_->list.nvOFDestroy == nullptr) {
-        log::error("nvof-session", std::format("CreateInstance/function table failed status={}", int(ist)));
-        status = Status::DeviceFailure;
+    status=fn_->load(static_cast<HMODULE>(dll_));
+    if(status!=Status::Ok){
+        log::error("nvof-session",std::format("Optical Flow API 5.0/D3D12 unavailable: {}",statusString(status)));
         return false;
     }
 

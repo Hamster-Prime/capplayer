@@ -1,14 +1,14 @@
 // Port of Veyra src/ui/bridge/Hardware.cpp (scanEffectCapabilities and the
 // frame-generation menu rules) without Qt. GPL-3.0-only, as the original.
 #include "capabilities.h"
+#include "frame_generation.h"
 #include "veyra/RuntimePaths.h"
 #include "veyra/gfx/AmfFrcBackend.h"
 #include "veyra/gfx/AmfVideoSrBackend.h"
 #include "veyra/gfx/D3D12DeviceContext.h"
-#include "veyra/gfx/RifeDmlBackend.h"
 #include "veyra/gfx/XessMfgUnlock.h"
 #include "veyra/gfx/XessSrBackend.h"
-#include "veyra/ngx/AnrProvider.h"
+#include "veyra/ngx/NvOfSession.h"
 #include "veyra/pipeline/AmdNrProvider.h"
 #include "veyra/pipeline/Rdna3NrBackend.h"
 #include "veyra/pipeline/VfgBackend.h"
@@ -32,7 +32,7 @@ bool contains(const std::wstring& haystack,const wchar_t* needle){
 bool fileExists(const std::filesystem::path& path){std::error_code ec;return std::filesystem::is_regular_file(path,ec);}
 // The adapter the engine opens (gfx::D3D12DeviceContext): preferred LUID when
 // set, else the first hardware D3D12 adapter in high-performance order.
-bool engineAdapter(DXGI_ADAPTER_DESC1& out){
+bool engineAdapter(DXGI_ADAPTER_DESC1& out,Microsoft::WRL::ComPtr<ID3D12Device>& probeDevice,std::optional<uint64_t> probed){
     Microsoft::WRL::ComPtr<IDXGIFactory6> factory;
     if(FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))return false;
     const uint64_t preferred=gfx::preferredAdapterLuid();
@@ -44,7 +44,11 @@ bool engineAdapter(DXGI_ADAPTER_DESC1& out){
             if(FAILED(adapter->GetDesc1(&d))||(d.Flags&DXGI_ADAPTER_FLAG_SOFTWARE))continue;
             const uint64_t luid=uint64_t(uint32_t(d.AdapterLuid.HighPart))<<32|d.AdapterLuid.LowPart;
             if(pass==0&&luid!=preferred)continue;
-            if(FAILED(D3D12CreateDevice(adapter.Get(),D3D_FEATURE_LEVEL_12_0,__uuidof(ID3D12Device),nullptr)))continue;
+            // Don't construct another full device or OF handle on every timed
+            // file refresh. A changed LUID or an explicit refresh reprobes.
+            const auto hr=(probed&&luid==*probed)?D3D12CreateDevice(adapter.Get(),D3D_FEATURE_LEVEL_12_0,__uuidof(ID3D12Device),nullptr):
+                D3D12CreateDevice(adapter.Get(),D3D_FEATURE_LEVEL_12_0,IID_PPV_ARGS(&probeDevice));
+            if(FAILED(hr))continue;
             out=d;return true;
         }
     return false;
@@ -52,11 +56,13 @@ bool engineAdapter(DXGI_ADAPTER_DESC1& out){
 const Capability kMissing{false,L"未知功能"};
 }
 
-void Capabilities::refresh(){
+void Capabilities::refresh(bool recheckDriver){
     using H=ui::HardwareEffect;
     caps_.clear();gpu_={};adapter_.clear();
     DXGI_ADAPTER_DESC1 d{};
-    if(engineAdapter(d)){
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    if(recheckDriver)probedAdapter_.reset();
+    if(engineAdapter(d,device,probedAdapter_)){
         adapter_=d.Description;
         gpu_.vendor=d.VendorId;gpu_.deviceId=d.DeviceId;
         gpu_.rtx=contains(adapter_,L"RTX");
@@ -65,6 +71,10 @@ void Capabilities::refresh(){
         gpu_.ampere=contains(adapter_,L"GeForce RTX 30");
         gpu_.rx9000=contains(adapter_,L"RX 90");
         gpu_.rx7000=pipeline::amdNrProvider(d.VendorId,d.Description)==pipeline::AmdNrProvider::RedDukeRdna3;
+    }else {
+        probedAdapter_.reset();
+        nvofDeviceSupported_=false;
+        amdFlowSupported_=false;
     }
     const auto nr=runtime::localRuntimeDirectory();
     const auto data=runtime::localDataDirectory();
@@ -74,8 +84,7 @@ void Capabilities::refresh(){
         const bool supported=ui::hardwareSupports(hardware,gpu_);
         caps_[id]={supported&&files,!supported?requirement:!files?L"未安装此功能的运行组件":L""};
     };
-    // NR (DLSS NR runtimes). Community / modified runtimes are not installed by
-    // CapPlayer; users may place them in runtime/experimental themselves.
+    // NR (DLSS NR runtimes), preinstalled by the local complete packages.
     add("nr2",H::NvidiaNrSf,fileExists(nr/"nr-ampere/nvngx_dlssnr.dll"),L"需要 NVIDIA RTX 显卡");
     add("nr3",H::NvidiaNr50,fileExists(nr/"nr-original/nvngx_dlssnr.dll"),L"需要 NVIDIA RTX 50 / Blackwell");
     const auto rdna3=(nr/"../amd-nr-rdna3").lexically_normal();
@@ -100,35 +109,33 @@ void Capabilities::refresh(){
     add("sr"+std::to_string(engine::kVideoSrNis),H::CrossVendor,fileExists(shaders/"NisSdr.dxil")&&fileExists(shaders/"NisHdr.dxil"),L"需要支持 DirectX 12 的硬件显卡");
     add("sr"+std::to_string(engine::kVideoSrAmf10),H::AmdFrc,gfx::AmfVideoSrBackend::available(),L"需要 AMD 显卡（驱动自带 AMF 运行库）");
     // Frame generation.
-    add("anr",H::CrossVendor,ngx::AnrProvider::available(nr.wstring()),L"需要支持 DirectX 12 的硬件显卡");
-    if(!caps_["anr"].available&&ui::hardwareSupports(H::CrossVendor,gpu_))
-        caps_["anr"].reason=L"未安装 ANR 组件（CapPlayer 不联网下载，需自行放入）";
     add("dlss",H::Nvidia,fileExists(nr/"nvngx_dlssg.dll"),L"需要 NVIDIA RTX 显卡");
     add("dlssglite",H::Nvidia,fileExists(nr/"dlssg-lite/nvngx_dlssg.dll"),L"需要 NVIDIA RTX 显卡");
     if(!caps_["dlssglite"].available&&ui::hardwareSupports(H::Nvidia,gpu_))caps_["dlssglite"].reason=L"需要自行放入 runtime/experimental/dlssg-lite 运行库";
     add("vfg",H::Vfg,pipeline::VfgBackend::runtimeAvailable(nr.wstring()),L"需要 NVIDIA RTX 30 / 40 / 50（30 系为实验兼容）");
     add("xess",H::CrossVendor,fileExists(data/"intel/experimental/libxess_fg.dll")&&fileExists(data/"intel/experimental/libxell.dll"),L"需要支持 DirectX 12 的硬件显卡");
-    add("fsr3",H::CrossVendor,fsrLoader&&fileExists(fsr/"amd_fidelityfx_framegeneration_dx12.dll"),L"需要支持 DirectX 12 的硬件显卡");
-    add("fsr4",H::Fsr4,fsrLoader&&fileExists(fsr/"amd_fidelityfx_framegeneration_dx12.dll"),L"需要 AMD RX 9000");
     add("amdfrc",H::AmdFrc,gfx::AmfFrcBackend::runtimeInstalled(),L"需要 AMD 显卡（驱动自带 AMF 运行库）");
-    const bool rifeHardware=ui::hardwareSupports(H::CrossVendor,gpu_);
-    const bool rifeRuntime=gfx::RifeDmlBackend::runtimeInstalled();
-    caps_["rife"]={rifeHardware&&rifeRuntime,!rifeHardware?L"需要支持 DirectX 12 的硬件显卡":
-        !rifeRuntime?L"需要 runtime/rife 中的 ONNX Runtime、DirectML 和 RIFE 模型":L""};
     // Other effects.
     add("hdr",H::Nvidia,fileExists(nr/"nvngx_truehdr.dll"),L"需要 NVIDIA RTX 显卡");
     add("dlaa",H::Nvidia,fileExists(nr/"nvngx_dlss.dll"),L"需要 NVIDIA RTX 显卡");
-    // Optical flow providers compiled into this build (SDKs are build-time inputs).
-#ifdef CAPPLAYER_HAS_NVOF
-    add("flow0",H::Nvidia,true,L"需要 NVIDIA RTX 显卡及 NVOF 驱动");
-#else
-    caps_["flow0"]={false,L"本版未包含 NVIDIA Optical Flow SDK"};
-#endif
-#ifdef CAPPLAYER_HAS_AMD_OF
-    add("flow1",H::CrossVendor,true,L"需要支持 DirectX 12 的硬件显卡");
-#else
-    caps_["flow1"]={false,L"本版未包含 AMD FidelityFX 光流库"};
-#endif
+    // Optical-flow backends are embedded; only the driver/device capabilities
+    // remain runtime prerequisites.
+    const uint64_t luid=uint64_t(uint32_t(d.AdapterLuid.HighPart))<<32|d.AdapterLuid.LowPart;
+    if(device){
+        nvofDeviceSupported_=gpu_.vendor==0x10DE&&ngx::NvOfSession::deviceSupported(device.Get());
+        D3D12_FEATURE_DATA_SHADER_MODEL model{D3D_SHADER_MODEL_6_2};
+        D3D12_FEATURE_DATA_D3D12_OPTIONS1 waves{};
+        amdFlowSupported_=SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL,&model,sizeof(model)))&&
+            model.HighestShaderModel>=D3D_SHADER_MODEL_6_2&&
+            SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1,&waves,sizeof(waves)))&&waves.WaveOps;
+        probedAdapter_=luid;
+    }
+    caps_["flow0"]={gpu_.vendor==0x10DE&&nvofDeviceSupported_,
+        gpu_.vendor!=0x10DE?L"需要支持光流的 NVIDIA 显卡":
+        !nvofDeviceSupported_?L"NVOF 后端已内置；当前 NVIDIA 显卡或驱动未开放 Optical Flow 5 / D3D12":L""};
+    add("flow1",H::CrossVendor,amdFlowSupported_,L"需要支持 DirectX 12 的硬件显卡");
+    if(!caps_["flow1"].available&&ui::hardwareSupports(H::CrossVendor,gpu_))
+        caps_["flow1"].reason=L"AMD 光流已内置；显卡和驱动需要支持 Shader Model 6.2 与 Wave Ops";
     add("flow2",H::CrossVendor,true,L"需要支持 DirectX 12 的硬件显卡");
     xessAudited_=gfx::XessMfgUnlock::providerIsAudited((data/L"intel"/L"experimental"/L"libxess_fg.dll").wstring());
 }
@@ -137,14 +144,10 @@ const Capability& Capabilities::get(const std::string& id) const{
 }
 const std::vector<Capabilities::FgChoice>& Capabilities::fgChoices(){
     static const std::vector<FgChoice> choices={
-        {FrameGenerationBackend::Anr,"anr",L"ANR FG（极差质量） · 本地实验",true,false},
         {FrameGenerationBackend::Dlss,"dlss",L"DLSS 帧生成"},
         {FrameGenerationBackend::XeSS,"xess",L"Intel XeSS · 实验"},
-        {FrameGenerationBackend::Fsr,"fsr3",L"FSR 3.1 · 2X"},
-        {FrameGenerationBackend::Fsr4,"fsr4",L"FSR 4 ML · RX 9000"},
         {FrameGenerationBackend::AmdFrc,"amdfrc",L"AMD FRC · 视频补帧 · 2X"},
-        {FrameGenerationBackend::Rife,"rife",L"RIFE · AI 视频补帧 · 2X / 3X"},
-        {FrameGenerationBackend::Vfg,"vfg",L"NVIDIA VFG 👑（顶级补帧质量） · RTX 30（实验）/ 40 / 50",false,true}};
+        {FrameGenerationBackend::Vfg,"vfg",L"NVIDIA VFG"}};
     return choices;
 }
 std::string Capabilities::fgId(FrameGenerationBackend backend){
@@ -152,21 +155,19 @@ std::string Capabilities::fgId(FrameGenerationBackend backend){
     return {};
 }
 engine::FrameGenerationAvailability Capabilities::fgAvailability() const{
-    return {available("dlss"),available("xess"),available("fsr3"),available("fsr4"),available("vfg"),available("anr"),available("amdfrc"),available("rife")};
+    return {available("dlss"),available("xess"),false,false,available("vfg"),false,available("amdfrc"),false};
 }
 unsigned Capabilities::fgMaxMultiplier(FrameGenerationBackend backend,const FgRuntimeHints& h) const{
-    if(backend==FrameGenerationBackend::Anr)
-        return h.appliedBackend==FrameGenerationBackend::Anr&&h.capabilityKnown&&h.multiFrameMax>0?unsigned(std::clamp(h.multiFrameMax+1,2,6)):6u;
+    if(!supportedFrameGeneration(backend))return 1;
     if(backend==FrameGenerationBackend::Vfg)return 8;
     if(engine::twoXFrameGeneration(backend))return 2;
-    if(backend==FrameGenerationBackend::Rife)return 3;
     if(backend==FrameGenerationBackend::XeSS){
         if(h.xessNative)return unsigned(std::clamp(h.xessMaxInterpolated+1,2,4));
         int cap=xessAudited_?4:2;
         if(h.xessMaxInterpolated>1)cap=std::max(cap,std::clamp(h.xessMaxInterpolated+1,2,4));
         return unsigned(cap);
     }
-    if(h.capabilityKnown&&h.multiFrameMax>0)return unsigned(std::clamp(h.multiFrameMax+1,2,6));
+    if(h.appliedBackend==FrameGenerationBackend::Dlss&&h.capabilityKnown&&h.multiFrameMax>0)return unsigned(std::clamp(h.multiFrameMax+1,2,6));
     return 6;
 }
 const std::vector<Capabilities::SrChoice>& Capabilities::srChoices(){
@@ -195,8 +196,9 @@ std::wstring Capabilities::unavailableReason(const engine::EnhancementSettings& 
 std::wstring Capabilities::sanitize(engine::EnhancementSettings& s) const{
     std::wstring notes;
     auto note=[&](const std::wstring& what,const Capability& c){if(!notes.empty())notes+=L"；";notes+=what+L"："+c.reason;};
+    normalizeFrameGeneration(s);
     const auto saved=s.frameGenerationBackend;
-    s.frameGenerationBackend=engine::restoredFrameGenerationBackend(saved,fgAvailability());
+    s.frameGenerationBackend=restoredFrameGeneration(saved,fgAvailability());
     if(s.frameGenerationBackend!=saved){
         const unsigned cap=fgMaxMultiplier(s.frameGenerationBackend,{});
         if(s.multiplier>cap)s.multiplier=cap;

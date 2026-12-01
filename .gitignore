@@ -5,3 +5,6 @@
 __pycache__/
 *.user
 third_party_local/
+# New binary/source archives are distributed through GitHub Releases.
+/dist/*.exe
+/dist/*.zip

@@ -7,6 +7,7 @@
 #include "veyra/engine/FrameGenerationSelection.h"
 #include "veyra/ui/EffectAvailability.h"
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -14,20 +15,20 @@ namespace capplayer {
 struct Capability { bool available=false; std::wstring reason; };
 // Runtime facts reported by a running session (PlayerSnapshot).
 struct FgRuntimeHints {
-    bool capabilityKnown=false; int multiFrameMax=0; // DLSS / ANR
+    bool capabilityKnown=false; int multiFrameMax=0; // DLSS
     int xessMaxInterpolated=0; bool xessNative=false;
     veyra::engine::FrameGenerationBackend appliedBackend=veyra::engine::FrameGenerationBackend::Dlss;
 };
 
 class Capabilities {
 public:
-    void refresh();
+    void refresh(bool recheckDriver=false);
     const Capability& get(const std::string& id) const;
     bool available(const std::string& id) const { return get(id).available; }
     const veyra::ui::EffectGpu& gpu() const { return gpu_; }
     std::wstring adapterName() const { return adapter_; }
-    // Frame generation menu rows in Veyra's order and wording.
-    struct FgChoice { veyra::engine::FrameGenerationBackend backend; std::string id; std::wstring label; bool danger=false, gold=false; };
+    // Frame generation providers offered by CapPlayer.
+    struct FgChoice { veyra::engine::FrameGenerationBackend backend; std::string id; std::wstring label; };
     static const std::vector<FgChoice>& fgChoices();
     static std::string fgId(veyra::engine::FrameGenerationBackend backend);
     veyra::engine::FrameGenerationAvailability fgAvailability() const;
@@ -45,5 +46,7 @@ private:
     veyra::ui::EffectGpu gpu_{};
     std::wstring adapter_;
     bool xessAudited_=false;
+    std::optional<uint64_t> probedAdapter_;
+    bool nvofDeviceSupported_=false,amdFlowSupported_=false;
 };
 }

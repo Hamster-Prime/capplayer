@@ -9,6 +9,7 @@
 #include <cwctype>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <utility>
 
 namespace capui {
@@ -26,7 +27,7 @@ constexpr int titleHeight=38, cornerDiameter=26;
 // Settings geometry in DIP. Content cards span [cardX, cardX+cardW).
 constexpr int formW=860, formH=640, sideW=200, cardX=224, cardW=612, innerX=240, innerW=580, fieldX=388, footerY=584;
 constexpr int pageCount=7;
-enum Id { Shot=101, Record, Sr, Flow, Mute, VolDown, VolUp, Full, Settings,
+enum Id { Shot=101, Record, Sr, Flow, Mute, VolDown, VolUp, Full, Settings, Source, Resolution, FrameRate, Noise,
     Dev=201, CapRes, CapRate, CapPixel, CapAudio, CapSpace, CapRange, CapNote, Profile, SwitchProfile, Rescan, Folder,
     Denoise, DnLuma, DnChroma, Nr, NrRuntimeBox, NrIntensity, NrNote, Aa, AaMethod, AaQuality, AaMlaaThreshold, AaMlaaStrength, AaTemporal,
     SrOn, SrAlgo, SrTarget, DlssModel, FsrSharp, SmartSr, SrNote, VideoHdr, HdrNote, DualSr, DualQuality, DualTarget,
@@ -35,13 +36,13 @@ enum Id { Shot=101, Record, Sr, Flow, Mute, VolDown, VolUp, Full, Settings,
     ColSaturation, ColTexture, ColClarity, ColDehaze, FlipVertical,
     AudioOut, Volume, MuteToggle, Stereo, AudioSyncBox, AudioOffset, Ingress, AudioState,
     DisplaySyncBox, OutRate, OutFps, LowQueue, Vrr, HdrOut, ForceSdr, Osd, Info,
-    Apply, Cancel,
+    Apply, Cancel, XessFlow,
     TabDev=401 };
-const Id dockIds[]={Shot,Record,Sr,Flow,Mute,VolDown,VolUp,Full,Settings};
-const wchar_t* dockTitles[]={L"截图",L"录制",L"超分",L"补帧",L"声音",L"−",L"＋",L"全屏",L"设置"};
-const int dockWidths[]={61,64,68,68,70,42,42,63,64};
+const Id dockIds[]={Source,Resolution,FrameRate,Sr,Flow,Noise,Shot,Record,Mute,VolDown,VolUp,Full,Settings};
+const wchar_t* dockTitles[]={L"设备",L"分辨率",L"帧率",L"超分",L"补帧",L"AI 降噪",L"截图",L"录制",L"声音",L"−",L"＋",L"全屏",L"设置"};
+const int dockWidths[]={68,82,68,64,64,76,56,56,70,38,38,56,56};
 const Id toggleIds[]={Denoise,Nr,Aa,SrOn,SmartSr,VideoHdr,DualSr,FgAdaptive,Pacing,MotionRefine,HudLock,DlssgLite,VfgAuto,FgStrict,
-    ColorOn,FlipVertical,MuteToggle,Stereo,LowQueue,Vrr,ForceSdr,Osd,Info};
+    ColorOn,FlipVertical,MuteToggle,Stereo,LowQueue,Vrr,ForceSdr,Osd,Info,XessFlow};
 // Owner-drawn button kinds (low byte of GWLP_USERDATA); 0x100 = sits on a card.
 enum ButtonKind { BtnSecondary=0, BtnPrimary=1, BtnNav=2, BtnToggle=3 };
 constexpr LONG_PTR onCard=0x100;
@@ -180,12 +181,13 @@ struct Window::Impl {
     std::vector<FormText> formTexts;
     std::vector<FormBox> formBoxes;
     std::map<int,bool> toggles;
+    std::optional<Options> draft;
     int focusedField=0;
     static inline WNDPROC comboBase=nullptr;
     int formDpi=96;
     std::array<RECT,std::size(dockIds)> hit{};
     int page=0, hover=-1, captionHover=-1, captionPressed=-1, dpi=96;
-    bool sync=false, movingOrSizing=false, overControls=false, animations=true;
+    bool sync=false, movingOrSizing=false, overControls=false, animations=true, floatingSettings=false;
     int dockPressed=-1;
     ULONGLONG fadeStart=0;
     POINT lastMouse{LONG_MIN,LONG_MIN};
@@ -206,11 +208,18 @@ struct Window::Impl {
     }
     void layoutDock(){
         RECT c{};GetClientRect(win.menu_,&c);
-        int total=0;for(int v:dockWidths)total+=v;
-        int x=px(15), avail=(int)c.right-2*x, accumulated=0;
-        for(size_t i=0;i<hit.size();++i){int start=accumulated;accumulated+=dockWidths[i];
-            hit[i]={x+avail*start/total,px(4),x+avail*accumulated/total,c.bottom-px(4)};}
-        roundRegion(win.menu_,c.right,c.bottom,c.bottom);
+        // Small players use two rows, keeping every setting easy to hit.
+        const bool twoRows=c.bottom>px(70);
+        auto row=[&](size_t first,size_t end,int top,int bottom){
+            int total=0;for(size_t i=first;i<end;++i)total+=dockWidths[i];
+            const int x=px(15),avail=int(c.right)-2*x;
+            int accumulated=0;
+            for(size_t i=first;i<end;++i){int start=accumulated;accumulated+=dockWidths[i];
+                hit[i]={x+avail*start/total,top+px(4),x+avail*accumulated/total,bottom-px(4)};}
+        };
+        if(twoRows){row(0,6,0,c.bottom/2);row(6,hit.size(),c.bottom/2,c.bottom);}
+        else row(0,hit.size(),0,c.bottom);
+        roundRegion(win.menu_,c.right,c.bottom,twoRows?px(26):c.bottom);
         if(tooltip)for(size_t i=0;i<hit.size();++i){
             TOOLINFOW t{};t.cbSize=sizeof(t);t.hwnd=win.menu_;t.uId=dockIds[i];t.rect=hit[i];
             SendMessageW(tooltip,TTM_NEWTOOLRECTW,0,(LPARAM)&t);
@@ -271,6 +280,8 @@ struct Window::Impl {
         HPEN pen=CreatePen(PS_SOLID,std::max(1,px(2)),fg);
         auto oldPen=SelectObject(dc,pen),oldBrush=SelectObject(dc,GetStockObject(HOLLOW_BRUSH));
         switch(id){
+        case Source:rect(2,3,22,17);line(12,17,12,22);line(7,22,17,22);break;
+        case Noise:oval(3,3,10,10);oval(14,5,21,12);oval(8,15,15,22);break;
         case Shot:rect(2,6,23,21);line(6,6,8,3);line(8,3,15,3);line(15,3,18,6);oval(8,8,17,17);break;
         case Record:
             oval(2,2,22,22);SetDCBrushColor(dc,fg);SelectObject(dc,GetStockObject(DC_BRUSH));
@@ -332,7 +343,7 @@ struct Window::Impl {
         draw(dc,smallFont,mint,{x,px(20),c.right-px(18),px(38)},L"CAPPLAYER  ·  采集监看");
         draw(dc,titleFont,RGB(242,245,249),{x,px(38),c.right-px(18),px(72)},L"等待视频信号");
         draw(dc,textFont,muted,{x,px(76),c.right-px(20),px(128)},
-             s.message.empty()?L"连接采集卡，或打开设置选择视频设备。":s.message,DT_LEFT|DT_WORDBREAK|DT_EDITCONTROL);
+             s.message.empty()?L"连接采集卡，点击底部悬浮栏的“设备”选择视频源。":s.message,DT_LEFT|DT_WORDBREAK|DT_EDITCONTROL);
         RECT rule{px(22),px(138),c.right-px(22),px(138)+std::max(1,px(1))};fill(dc,rule,RGB(42,50,59));
         // Keyboard hints as quiet key caps.
         int hx=px(22);const int top=px(148),bottom=px(170);
@@ -371,14 +382,15 @@ struct Window::Impl {
             SelectObject(dc,oldP);SelectObject(dc,oldB);
         }else if(h==win.menu_){
             fill(dc,c,RGB(62,74,84));RECT inside=c;
-            InflateRect(&inside,-px(1),-px(1));pill(dc,inside,surface);
+            InflateRect(&inside,-px(1),-px(1));panel(dc,inside,c.bottom>px(70)?px(26):c.bottom,surface);
             for(size_t i=0;i<hit.size();++i){
-                RECT r=hit[i];bool active=(dockIds[i]==Record&&s.recording)||(dockIds[i]==Sr&&s.srActive)||(dockIds[i]==Flow&&s.flowActive)||(dockIds[i]==Mute&&o.mute);
+                RECT r=hit[i];bool active=(dockIds[i]==Record&&s.recording)||(dockIds[i]==Sr&&s.srActive)||(dockIds[i]==Flow&&s.flowActive)||(dockIds[i]==Noise&&s.nrActive)||(dockIds[i]==Mute&&o.mute);
                 const bool warn=false;
                 // Separate capture, enhancement, audio and window actions
                 // into quiet groups; use color *and* label/state for selection.
-                if(i==2||i==4||i==7){
-                    RECT rule{r.left,c.bottom/2-px(9),r.left+std::max(1,px(1)),c.bottom/2+px(9)};
+                if(dockIds[i]==Sr||dockIds[i]==Shot||dockIds[i]==Mute||dockIds[i]==Full){
+                    const int cy=(r.top+r.bottom)/2;
+                    RECT rule{r.left,cy-px(9),r.left+std::max(1,px(1)),cy+px(9)};
                     fill(dc,rule,RGB(58,69,80));
                 }
                 bool pressed=(int)i==dockPressed&&(int)i==hover;
@@ -395,7 +407,16 @@ struct Window::Impl {
                 if(dockIds[i]==VolDown)label=L"减";
                 if(dockIds[i]==VolUp)label=L"加";
                 auto fg=warn?RGB(255,196,128):active?(dockIds[i]==Record?RGB(255,161,146):mint):RGB(236,241,246);
-                drawGlyph(dc,dockIds[i],r,fg);
+                if(dockIds[i]==Resolution||dockIds[i]==FrameRate){
+                    const auto list=formatLists.find(o.deviceId);
+                    const auto* f=o.formatKey.empty()||list==formatLists.end()?nullptr:
+                        veyra::source::selectCaptureFormat(list->second.formats,-1,o.formatKey);
+                    std::wstring value=L"自动";
+                    if(f)value=dockIds[i]==Resolution?std::to_wstring(f->width)+L"×"+std::to_wstring(f->height):trimmed(f->fps,2);
+                    else if(dockIds[i]==FrameRate&&s.sourceFps>0)value=trimmed(s.sourceFps,2);
+                    RECT valueRect=r;valueRect.bottom=r.top+px(25);
+                    draw(dc,smallFont,fg,valueRect,value,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+                }else drawGlyph(dc,dockIds[i],r,fg);
                 RECT caption=r;caption.top=r.top+px(25);
                 draw(dc,textFont,fg,caption,label,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
             }
@@ -420,24 +441,27 @@ struct Window::Impl {
 
     // ---------------------------------------------------------------- settings
     int fp(int v)const{return MulDiv(v,formDpi,96);}
-    RECT fr(int x,int y,int w,int h)const{return {fp(x),fp(y),fp(x+w),fp(y+h)};}
+    int formX(int x)const{return x+(floatingSettings?16-cardX:0);}
+    RECT fr(int x,int y,int w,int h)const{return {fp(formX(x)),fp(y),fp(formX(x+w)),fp(y+h)};}
     bool visibleOn(int p)const{return p<0||p==page;}
     void paintSettings(HDC target,RECT c){
         // Double-buffered: the form is repainted on every page switch.
         HDC dc=CreateCompatibleDC(target);HBITMAP bmp=CreateCompatibleBitmap(target,c.right,c.bottom);
         auto oldBmp=SelectObject(dc,bmp);
         fill(dc,c,sBg);
-        fill(dc,{0,0,fp(sideW),c.bottom},sSide);
-        fill(dc,{fp(sideW),0,fp(sideW)+std::max(1,fp(1)),c.bottom},sCardLine);
-        fill(dc,{fp(cardX),fp(footerY),fp(cardX+cardW),fp(footerY)+std::max(1,fp(1))},sCardLine);
+        if(!floatingSettings){
+            fill(dc,{0,0,fp(sideW),c.bottom},sSide);
+            fill(dc,{fp(sideW),0,fp(sideW)+std::max(1,fp(1)),c.bottom},sCardLine);
+        }
+        fill(dc,fr(cardX,footerY,cardW,1),sCardLine);
         for(const auto& b:formBoxes){
-            if(!visibleOn(b.page))continue;
+            if(!visibleOn(b.page)||(floatingSettings&&b.x<cardX))continue;
             RECT r=fr(b.x,b.y,b.w,b.h);
             if(b.field)panel(dc,r,fp(8),sField,focusedField==b.id?mint:sFieldLine);
             else panel(dc,r,fp(14),sCard,sCardLine);
         }
         for(const auto& t:formTexts){
-            if(!visibleOn(t.page)||t.s.empty())continue;
+            if(!visibleOn(t.page)||t.s.empty()||(floatingSettings&&t.x<cardX))continue;
             RECT r=fr(t.x,t.y,t.w,t.h);
             switch(t.style){
             case TxTitle:draw(dc,formTitle,sText,r,t.s);break;
@@ -495,31 +519,48 @@ struct Window::Impl {
         int ncW=frame.right-frame.left,ncH=frame.bottom-frame.top;
         const auto& work=mi.rcWork;
         // Keep Apply/Cancel on screen even on a small or high-scaling display.
-        int next=std::max(1,std::min({physicalDpi,int((work.right-work.left-ncW)*96/formW),
-                                                  int((work.bottom-work.top-ncH)*96/formH)}));
+        const int width=floatingSettings?cardW+32:formW;
+        int availableHeight=work.bottom-work.top-ncH;
+        RECT dock{};bool below=false;
+        if(floatingSettings){
+            GetWindowRect(win.menu_,&dock);
+            const int above=dock.top-work.top-px(10),under=work.bottom-dock.bottom-px(10);
+            below=above<MulDiv(formH,physicalDpi,96)&&under>above;
+            availableHeight=std::max(1,below?under:above);
+        }
+        int next=std::max(1,std::min({physicalDpi,int((work.right-work.left-ncW)*96/width),
+                                                  availableHeight*96/formH}));
         if(next!=formDpi||!formFont){
             formDpi=next;
             HFONT old[]={formFont,formStrong,formSmall,formTitle,formHeader};
             formFont=makeFont(fp(14),false);formStrong=makeFont(fp(14),true);formSmall=makeFont(fp(13),false);
             formTitle=makeFont(fp(22),true);formHeader=makeFont(fp(15),true);
             for(auto &c:formControls){
-                SetWindowPos(c.h,nullptr,fp(c.x),fp(c.y),fp(c.w),fp(c.height),SWP_NOZORDER|SWP_NOACTIVATE);
                 SendMessageW(c.h,WM_SETFONT,(WPARAM)(c.strong?formStrong:formFont),TRUE);
             }
             sizeCombos();
             for(HFONT f:old)DeleteObject(f);
             InvalidateRect(win.settings_,nullptr,FALSE);
         }
-        int w=fp(formW)+ncW,h=fp(formH)+ncH;
+        for(auto& c:formControls){
+            SetWindowPos(c.h,nullptr,fp(formX(c.x)),fp(c.y),fp(c.w),fp(c.height),SWP_NOZORDER|SWP_NOACTIVATE);
+            if(c.x<cardX)ShowWindow(c.h,floatingSettings?SW_HIDE:SW_SHOWNA);
+        }
+        int w=fp(width)+ncW,h=fp(formH)+ncH;
         int x=center?(anchor.left+anchor.right-w)/2:anchor.left;
         int y=center?(anchor.top+anchor.bottom-h)/2:anchor.top;
+        if(floatingSettings){
+            x=(dock.left+dock.right-w)/2;y=below?dock.bottom+px(10):dock.top-px(10)-h;
+        }
         x=std::clamp(x,int(work.left),std::max<int>(work.left,work.right-w));
         y=std::clamp(y,int(work.top),std::max<int>(work.top,work.bottom-h));
         SetWindowPos(win.settings_,nullptr,x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE);
+        if(floatingSettings)roundRegion(win.settings_,w,h,fp(18));else SetWindowRgn(win.settings_,nullptr,TRUE);
+        InvalidateRect(win.settings_,nullptr,FALSE);
     }
     HWND button(const wchar_t* label,int id,int x,int y,int w,int h,LONG_PTR kind){
         HWND b=CreateWindowExW(0,L"BUTTON",label,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,
-            fp(x),fp(y),fp(w),fp(h),win.settings_,(HMENU)(INT_PTR)id,win.instance_,nullptr);
+            fp(formX(x)),fp(y),fp(w),fp(h),win.settings_,(HMENU)(INT_PTR)id,win.instance_,nullptr);
         if(b){SetWindowLongPtrW(b,GWLP_USERDATA,kind);formControl(b,x,y,w,h,(kind&0xff)==BtnPrimary);}
         return b;
     }
@@ -531,14 +572,14 @@ struct Window::Impl {
         // Borderless edit inside a painted, rounded field (focus = accent ring).
         formBoxes.push_back({page,x,y,w,30,true,id});
         HWND e=CreateWindowExW(0,L"EDIT",initial,WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL,
-            fp(x+10),fp(y+5),fp(w-20),fp(20),win.settings_,(HMENU)(INT_PTR)id,win.instance_,nullptr);
+            fp(formX(x+10)),fp(y+5),fp(w-20),fp(20),win.settings_,(HMENU)(INT_PTR)id,win.instance_,nullptr);
         if(e)formControl(e,x+10,y+5,w-20,20,false);
         return e;
     }
     HWND combo(int id,int x,int y,int w,int dropHeight=320){
         // Owner-drawn list so unavailable backends can be greyed with their reason.
         HWND c=CreateWindowExW(0,L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST|CBS_OWNERDRAWFIXED|CBS_HASSTRINGS|WS_VSCROLL,
-            fp(x),fp(y),fp(w),fp(dropHeight),win.settings_,(HMENU)(INT_PTR)id,win.instance_,nullptr);
+            fp(formX(x)),fp(y),fp(w),fp(dropHeight),win.settings_,(HMENU)(INT_PTR)id,win.instance_,nullptr);
         if(!c)return c;
         // Paint the closed field ourselves so it matches the edits on every
         // Windows release; the drop-down list is drawn in WM_DRAWITEM.
@@ -598,7 +639,7 @@ struct Window::Impl {
             if(len>0){label.resize(size_t(len)+1);SendMessageW(d.hwndItem,CB_GETLBTEXT,d.itemID,(LPARAM)label.data());label.resize(wcslen(label.c_str()));}}
         const bool disabled=choice&&choice->disabled;
         RECT t=r;t.left+=fp(10);t.right-=fp(8);
-        COLORREF color=disabled?RGB(104,114,126):choice&&choice->danger?RGB(255,130,120):choice&&choice->gold?RGB(240,204,120):sText;
+        COLORREF color=disabled?RGB(104,114,126):sText;
         if(choice&&!choice->note.empty()){
             RECT top=t;top.bottom=(r.top+r.bottom)/2+fp(1);RECT bottom=t;bottom.top=top.bottom-fp(2);
             draw(dc,formFont,color,top,label,DT_LEFT|DT_SINGLELINE|DT_BOTTOM);
@@ -658,7 +699,7 @@ struct Window::Impl {
     }
 
     // ---- choice lists (combo boxes) ----
-    struct Choice { int value=0; std::wstring key, label, note; bool disabled=false, danger=false, gold=false; };
+    struct Choice { int value=0; std::wstring key, label, note; bool disabled=false; };
     std::map<int,std::vector<Choice>> choices;
     std::map<int,int> lastValid; // id -> last selected enabled index
     const Choice* choiceAt(int id,int index)const{
@@ -795,7 +836,8 @@ struct Window::Impl {
         toggle(MotionRefine,L"边缘神盾（精修光流运动）",innerX,426,286);toggle(HudLock,L"HUD 自动锁定",innerX+296,426,innerW-296);
         card(472,96,L"厂商选项");
         toggle(DlssgLite,L"DLSS 性能模式",innerX,508,286);toggle(VfgAuto,L"VFG 自动调控",innerX+296,508,innerW-296);
-        toggle(FgStrict,L"严格准入（节奏更稳，生成帧更少）",innerX,536,innerW);
+        toggle(FgStrict,L"严格准入（更稳，生成帧更少）",innerX,536,286);
+        toggle(XessFlow,L"XeSS 使用所选光流",innerX+296,536,innerW-296);
 
         page=4;
         pageHeader(L"色彩",L"Lightroom 式调色，实时生效，不重建处理链。滑块范围 −100～100，曝光 −5～5。");
@@ -849,13 +891,30 @@ struct Window::Impl {
     static bool isToggle(int id){return std::find(std::begin(toggleIds),std::end(toggleIds),id)!=std::end(toggleIds);}
 
     // ---- capture format selection ----
-    std::vector<veyra::source::CaptureFormat> formats;
-    std::wstring formatNote;
+    struct FormatList {std::vector<veyra::source::CaptureFormat> formats;std::wstring note;};
+    std::map<std::wstring,FormatList> formatLists;
+    const Options& formOptions()const{return draft?*draft:win.options_;}
+    std::wstring formFormatKey()const{
+        const int res=chosenValue(CapRes,-1);
+        return res==-1?L"":res==-2?formOptions().formatKey:chosenKey(CapPixel);
+    }
+    const FormatList& formFormats()const{
+        static const FormatList pending{{},L"正在读取此设备的采集格式…"};
+        auto it=formatLists.find(formOptions().deviceId);
+        return it==formatLists.end()?pending:it->second;
+    }
+    void beginForm(){draft=win.options_;syncForm();}
+    void endForm(){
+        draft.reset();
+        win.notify(Action::EndSettingsPreview);
+        std::erase_if(formatLists,[&](const auto& e){return e.first!=win.options_.deviceId;});
+    }
     const veyra::source::CaptureFormat* currentFormat(const std::wstring& key)const{
-        return key.empty()?nullptr:veyra::source::selectCaptureFormat(formats,-1,key);
+        return key.empty()?nullptr:veyra::source::selectCaptureFormat(formFormats().formats,-1,key);
     }
     void syncFormats(const std::wstring& key){
         using namespace veyra::source;
+        const auto& [formats,formatNote]=formFormats();
         const auto* current=currentFormat(key);
         std::vector<Choice> res{{-1,L"",L"自动（推荐，最高清晰度与帧率）"}};
         for(const auto& o:captureResolutionOptions(formats))res.push_back({0,o.id,o.label});
@@ -871,6 +930,7 @@ struct Window::Impl {
     }
     void rebuildRates(const veyra::source::CaptureFormat* current){
         using namespace veyra::source;
+        const auto& formats=formFormats().formats;
         std::vector<Choice> rates,pixels;
         if(current){
             auto all=captureFrameRateOptions(formats,current);
@@ -889,6 +949,7 @@ struct Window::Impl {
     // A new resolution or rate keeps the other axes when that combination exists.
     void retargetFormat(veyra::source::CaptureFormatAxis axis,const std::wstring& id){
         using namespace veyra::source;
+        const auto& formats=formFormats().formats;
         const auto* current=currentFormat(chosenKey(CapPixel));
         const CaptureFormat* next=nullptr;
         if(axis==CaptureFormatAxis::Resolution){
@@ -916,15 +977,12 @@ struct Window::Impl {
     std::wstring fgProviderText(veyra::engine::FrameGenerationBackend b){
         using B=veyra::engine::FrameGenerationBackend;
         switch(b){
-        case B::Anr:return L"Apex Neural Rendering · 2X～6X · 视频估算输入；组件需自行放入，效果与速度以实际运行为准。";
-        case B::Vfg:return caps&&caps->gpu().ampere?L"RTX 30 VFG 为实验兼容，支持 2X～8X，实际画质与速度需实卡验证。":
-                L"VFG 支持 2X～8X 与低 / 中 / 高质量（及混合档）；6X～8X 为实验档，高倍高质量会增加处理时间。";
-        case B::Rife:return L"RIFE 4.26（3X 用 4.22 lite）经 DirectML 在任意 DirectX 12 显卡上运行，只用前后两帧；比 AMD FRC 清晰，GPU 占用与延迟略高。";
+        case B::Vfg:return caps&&caps->gpu().ampere?L"RTX 30 VFG 为实验兼容，支持 2X～8X，自行估算运动，不读取下方光流。":
+                L"VFG 自行估算运动，不读取下方光流。支持 2X～8X 与混合质量档；6X～8X 为实验档。";
         case B::AmdFrc:return L"AMD 驱动自带的视频补帧（AMF FRC），只用前后两帧估算运动，固定 2X。";
-        case B::Fsr4:return L"FSR 4 ML 需要 RX 9000 与支持的驱动，不可用时自动改用 FSR 3.1。";
-        case B::Fsr:return L"FSR 3.1 跨厂商补帧 · 最高 2X。";
-        case B::XeSS:return L"Intel 显卡为原生路径；其他显卡 2X 可用，3X / 4X 为实验解锁。";
+        case B::XeSS:return L"Intel 显卡为原生路径；其他显卡 3X / 4X 为实验解锁。选择下方光流即启用；可取消“XeSS 使用所选光流”恢复默认。";
         case B::Dlss:break;
+        default:return L"此补帧方式已移除，请重新选择。";
         }
         return L"NVIDIA RTX 补帧；倍率以运行库实际能力为准（RTX 40 最高 2X，RTX 50 最高 6X）。";
     }
@@ -941,6 +999,7 @@ struct Window::Impl {
         if(b==B::Dlss&&pick==5)pick=4;
         setChoices(FgMult,list,int(pick));
         EnableWindow(ctrl(VfgQuality),b==B::Vfg);
+        EnableWindow(ctrl(XessFlow),b==B::XeSS);
         setFormText(FgNote,fgProviderText(b));
     }
     void rebuildAaQuality(veyra::engine::AntiAliasMethod m,unsigned quality){
@@ -966,25 +1025,33 @@ struct Window::Impl {
         EnableWindow(ctrl(DlssModel),q==0);EnableWindow(ctrl(FsrSharp),q==int(veyra::engine::kVideoSrFsr));
     }
 
+    void syncDeviceList(const std::wstring& id){
+        std::vector<Choice> list{{-1,L"",L"自动选择视频设备"}};
+        for(const auto& d:win.devices_)list.push_back({0,d.first,d.second});
+        if(!id.empty()&&std::none_of(win.devices_.begin(),win.devices_.end(),[&](const auto& d){return d.first==id;}))
+            list.push_back({0,id,L"已选择的视频设备（未连接）"});
+        setChoices(Dev,std::move(list),-1,id);
+    }
+    void syncAudioInputs(int mode,const std::wstring& path){
+        std::vector<Choice> list{{capui::kAudioAuto,L"",L"自动匹配采集卡音频"},{capui::kAudioFromVideo,L"",L"使用视频设备自带的音频"},{capui::kAudioOff,L"",L"关闭采集音频"}};
+        for(const auto& a:audioInputs)list.push_back({capui::kAudioDevice,a.first,a.second});
+        if(mode==capui::kAudioDevice&&std::none_of(audioInputs.begin(),audioInputs.end(),[&](const auto& a){return a.first==path;}))
+            list.push_back({capui::kAudioDevice,path,L"上次选择的音频输入（未连接）",L"插回设备后自动使用；连接时暂时静音"});
+        setChoices(CapAudio,std::move(list),mode,mode==capui::kAudioDevice?path:L"");
+    }
+    void updateNrNote(){
+        auto c=chosen(NrRuntimeBox);
+        setFormText(NrNote,!c?L"":c->disabled?c->note:caps?L"运行库就绪":L"");
+    }
     void syncForm(){
         if(!win.settings_)return;
         using namespace veyra::engine;
         sync=true;
-        const auto& o=win.options_;const auto& s=o.settings;
+        const auto& o=formOptions();const auto& s=o.settings;
         // Device and capture.
-        {
-            std::vector<Choice> list{{-1,L"",L"自动选择视频设备"}};
-            for(const auto& d:win.devices_)list.push_back({0,d.first,d.second});
-            setChoices(Dev,list,-1,o.deviceId);
-        }
+        syncDeviceList(o.deviceId);
         syncFormats(o.formatKey);
-        {
-            std::vector<Choice> list{{capui::kAudioAuto,L"",L"自动匹配采集卡音频"},{capui::kAudioFromVideo,L"",L"使用视频设备自带的音频"},{capui::kAudioOff,L"",L"关闭采集音频"}};
-            for(const auto& a:audioInputs)list.push_back({capui::kAudioDevice,a.first,a.second});
-            if(o.audio==capui::kAudioDevice&&std::none_of(audioInputs.begin(),audioInputs.end(),[&](const auto& a){return a.first==o.audioPath;}))
-                list.push_back({capui::kAudioDevice,o.audioPath,L"上次选择的音频输入（未连接）",L"插回设备后自动使用；连接时暂时静音"});
-            setChoices(CapAudio,list,o.audio,o.audio==capui::kAudioDevice?o.audioPath:L"");
-        }
+        syncAudioInputs(o.audio,o.audioPath);
         setChoices(CapSpace,{{0,L"",L"传输：自动"},{1,L"",L"PQ（HDR10）"},{2,L"",L"HLG"},{3,L"",L"BT.709（SDR）"}},int(o.colorSpace));
         setChoices(CapRange,{{0,L"",L"范围：自动"},{1,L"",L"有限范围（16–235）"},{2,L"",L"完整范围（0–255）"}},int(o.colorRange));
         setText(ctrl(Profile),o.profile);
@@ -993,11 +1060,11 @@ struct Window::Impl {
         setText(ctrl(DnLuma),std::to_wstring(int(std::lround(s.videoDenoise.luma*100))));
         setText(ctrl(DnChroma),std::to_wstring(int(std::lround(s.videoDenoise.chroma*100))));
         setToggle(Nr,s.nr);
-        setChoices(NrRuntimeBox,{capChoice(2,L"社区 SF · RTX 20～50（需自行放入运行库）","nr2"),
-                              capChoice(3,L"NVIDIA 原版 · RTX 50（需自行放入运行库）","nr3"),
-                              capChoice(4,L"AMD NR · RX 7000 / 9000（需自行放入运行库）","nr4")},int(currentNrRuntime(s.nrRuntime)));
+        setChoices(NrRuntimeBox,{capChoice(2,L"社区 SF · RTX 20～50","nr2"),
+                              capChoice(3,L"NVIDIA 原版 · RTX 50","nr3"),
+                              capChoice(4,L"AMD NR · RX 7000 / 9000","nr4")},int(currentNrRuntime(s.nrRuntime)));
         setText(ctrl(NrIntensity),std::to_wstring(int(std::lround(s.model.intensity*100))));
-        setFormText(NrNote,L"AI 降噪运行库不随安装包附带");
+        updateNrNote();
         setToggle(Aa,s.antiAlias.enabled);
         setChoices(AaMethod,{{0,L"",L"FXAA"},{1,L"",L"SMAA"},{2,L"",L"MLAA"},capChoice(3,L"DLAA（NVIDIA RTX）","dlaa")},int(s.antiAlias.method));
         rebuildAaQuality(s.antiAlias.method,s.antiAlias.quality);
@@ -1020,7 +1087,7 @@ struct Window::Impl {
         {
             std::vector<Choice> list;
             for(const auto& c:capplayer::Capabilities::fgChoices()){
-                auto ch=capChoice(int(c.backend),c.label,c.id);ch.danger=c.danger;ch.gold=c.gold;list.push_back(ch);
+                list.push_back(capChoice(int(c.backend),c.label,c.id));
             }
             setChoices(FgBackend,list,int(s.frameGenerationBackend));
         }
@@ -1031,6 +1098,7 @@ struct Window::Impl {
                             {int(ContentRate::Capture60To30),L"",L"采集 60 → 30（主机 30 帧游戏）"},{int(ContentRate::Capture60To30Original),L"",L"采集 60 → 30 · 保留原帧"}},
                     int(currentContentRate(s.content)));
         setToggle(FgAdaptive,s.fgAdaptive);setToggle(Pacing,s.pacingRepair);setToggle(MotionRefine,s.fgMotionRefine);setToggle(HudLock,s.hudLock);
+        setToggle(XessFlow,s.fgMotion==MotionSource::OpticalFlow);
         setToggle(DlssgLite,s.dlssgLite);
         if(HWND lite=ctrl(DlssgLite))EnableWindow(lite,!caps||caps->available("dlssglite"));setToggle(VfgAuto,s.vfgAutoRegulate);setToggle(FgStrict,s.fgStrictAdmission);
         // Colour.
@@ -1067,10 +1135,12 @@ struct Window::Impl {
         sync=false;
     }
     void selectDevice(bool changedDevice){
-        win.options_.deviceId=chosenKey(Dev);
+        Options preview=formOptions();
+        preview.deviceId=chosenKey(Dev);
         std::wstring profile=getText(ctrl(Profile));
-        win.options_.profile=changedDevice||profile.empty()?L"默认":profile;
-        win.options_.formatKey.clear();win.notify(Action::SelectDevice);
+        preview.profile=changedDevice?L"":profile.empty()?L"默认":profile;
+        preview.formatKey.clear();
+        if(win.callback_)win.callback_(Action::PreviewDevice,preview);
     }
     bool readNumber(int id,double minimum,double maximum,double& value,bool integer,int pageOf){
         auto str=getText(ctrl(id));wchar_t* end=nullptr;
@@ -1084,7 +1154,7 @@ struct Window::Impl {
     }
     bool applyForm(){
         using namespace veyra::engine;
-        Options next=win.options_;
+        Options next=formOptions();
         auto& s=next.settings;
         auto profile=getText(ctrl(Profile));if(profile.empty())profile=L"默认";
         if(profile!=next.profile){
@@ -1092,8 +1162,20 @@ struct Window::Impl {
         }
         double v=0;
         // Capture connection.
+        if((!next.deviceId.empty()&&std::none_of(win.devices_.begin(),win.devices_.end(),[&](const auto& d){return d.first==next.deviceId;})) ||
+           (next.deviceId.empty()&&!win.options_.deviceId.empty())){
+            switchPage(0);MessageBoxW(win.settings_,L"设备列表已改变，请重新选择视频设备。",L"设备与采集",MB_OK|MB_ICONINFORMATION);return false;
+        }
         if(const int res=chosenValue(CapRes,-1);res==-1)next.formatKey.clear();
-        else if(res!=-2)next.formatKey=chosenKey(CapPixel); // -2: keep the saved key
+        else if(res!=-2){
+            // Formats belong to the draft device. A late answer for another
+            // device must never attach its key to this request.
+            next.formatKey=chosenKey(CapPixel);
+            const auto* f=currentFormat(next.formatKey);
+            if(!f||!f->supported){
+                switchPage(0);MessageBoxW(win.settings_,L"请选择当前设备支持的分辨率、帧率和像素格式，或改用自动。",L"采集格式",MB_OK|MB_ICONINFORMATION);return false;
+            }
+        } // -2: keep this draft profile's saved key
         next.audio=chosenValue(CapAudio,capui::kAudioAuto);next.audioPath=next.audio==capui::kAudioDevice?chosenKey(CapAudio):L"";
         next.colorSpace=unsigned(chosenValue(CapSpace));next.colorRange=unsigned(chosenValue(CapRange));
         // Denoise / NR / AA.
@@ -1123,6 +1205,10 @@ struct Window::Impl {
         if(s.multiplier>1)next.lastMultiplier=s.multiplier;
         s.vfgQuality=uint32_t(chosenValue(VfgQuality,1));
         s.opticalFlowBackend=OpticalFlowBackend(chosenValue(FlowBackend,2));
+        if(s.frameGenerationBackend==FrameGenerationBackend::XeSS){
+            if(toggled(XessFlow))s.fgMotion=MotionSource::OpticalFlow;
+            else if(s.fgMotion==MotionSource::OpticalFlow)s.fgMotion=MotionSource::Automatic;
+        }
         s.content=ContentRate(chosenValue(ContentBox,0));
         s.fgAdaptive=toggled(FgAdaptive);s.pacingRepair=toggled(Pacing);s.fgMotionRefine=toggled(MotionRefine);s.hudLock=toggled(HudLock);
         s.dlssgLite=toggled(DlssgLite);s.vfgAutoRegulate=toggled(VfgAuto);s.fgStrictAdmission=toggled(FgStrict);
@@ -1171,9 +1257,10 @@ struct Window::Impl {
         RECT dock{};GetWindowRect(win.menu_,&dock);
         if(PtInRect(&dock,p)){
             POINT q=p;ScreenToClient(win.menu_,&q);
-            const int r=(dock.bottom-dock.top)/2;
+            const int r=dock.bottom-dock.top>px(70)?px(13):(dock.bottom-dock.top)/2;
             const int cx=std::clamp(int(q.x),r,std::max(r,int(dock.right-dock.left)-r));
-            if((q.x-cx)*(q.x-cx)+(q.y-r)*(q.y-r)<=r*r)return true;
+            const int cy=std::clamp(int(q.y),r,std::max(r,int(dock.bottom-dock.top)-r));
+            if((q.x-cx)*(q.x-cx)+(q.y-cy)*(q.y-cy)<=r*r)return true;
         }
         if(edgeAt(p)!=HTCLIENT)return false;
         RECT player{};GetWindowRect(win.root_,&player);
@@ -1181,6 +1268,9 @@ struct Window::Impl {
     }
     void observe(POINT p,bool mayReveal) {
         if(movingOrSizing||IsIconic(win.root_))return;
+        // The modeless sheet is part of the dock. Do not hide its anchor while
+        // the user is over the sheet or a native combo's separate list HWND.
+        if(floatingSettings&&IsWindowVisible(win.settings_)){overControls=true;return;}
         if(!insidePlayer(p)){
             overControls=false;win.showMenu(false);return;
         }
@@ -1206,6 +1296,7 @@ struct Window::Impl {
     }
     void endMoveSize(){
         movingOrSizing=false;GetCursorPos(&lastMouse);updateVisibility();
+        if(floatingSettings&&IsWindowVisible(win.settings_))win.showMenu(true);
         if(expireToast>GetTickCount64())ShowWindow(toast,SW_SHOWNOACTIVATE);
     }
     void animateDock(){
@@ -1237,8 +1328,12 @@ struct Window::Impl {
                 case CapRes:if(chosenValue(CapRes,-1)!=-2)retargetFormat(CaptureFormatAxis::Resolution,chosenValue(CapRes,-1)==-1?L"":chosenKey(CapRes));break;
                 case CapRate:retargetFormat(CaptureFormatAxis::FrameRate,chosenKey(CapRate));break;
                 case FgBackend:rebuildMultipliers(veyra::engine::FrameGenerationBackend(chosenValue(FgBackend)),unsigned(std::max(1,chosenValue(FgMult,1))));break;
+                // XeSS normally supplies its own motion. Explicitly choosing
+                // a provider opts in; the vendor toggle restores Automatic.
+                case FlowBackend:if(IsWindowEnabled(ctrl(XessFlow)))setToggle(XessFlow,true);break;
                 case AaMethod:rebuildAaQuality(veyra::engine::AntiAliasMethod(chosenValue(AaMethod,1)),unsigned(chosenValue(AaQuality)));break;
                 case SrAlgo:updateSrNote();break;
+                case NrRuntimeBox:updateNrNote();break;
                 default:break;
                 }
                 return;
@@ -1250,26 +1345,41 @@ struct Window::Impl {
         switch(id){
         case Shot:win.notify(Action::Snapshot);break;
         case Record:win.notify(Action::ToggleRecord);break;
-        case Sr:o.settings.sr=!o.settings.sr;reflectDock();win.notify(Action::ToggleSuperResolution);break;
+        case Source:win.openSettings(0,true,Dev);break;
+        case Resolution:win.openSettings(0,true,CapRes);break;
+        case FrameRate:win.openSettings(0,true,CapRate);break;
+        case Noise:{
+            if(!o.settings.nr&&caps){
+                const auto key="nr"+std::to_string(int(veyra::engine::currentNrRuntime(o.settings.nrRuntime)));
+                if(!caps->available(key)){win.openSettings(1,true,NrRuntimeBox);break;}
+            }
+            o.settings.nr=!o.settings.nr;reflectDock(Noise);win.notify(Action::ApplyOptions);break;
+        }
+        case Sr:
+            if(!o.settings.sr&&caps&&!caps->available("sr"+std::to_string(veyra::engine::currentVideoSrQuality(o.settings.videoSrQuality)))){
+                win.openSettings(2,true,SrAlgo);break;
+            }
+            o.settings.sr=!o.settings.sr;reflectDock(Sr);win.notify(Action::ToggleSuperResolution);break;
         case Flow:
             if(o.settings.multiplier>1){o.lastMultiplier=o.settings.multiplier;o.settings.multiplier=1;}
             else{
+                if(caps&&!caps->available(capplayer::Capabilities::fgId(o.settings.frameGenerationBackend))){win.openSettings(3,true,FgBackend);break;}
                 unsigned m=std::max(2u,o.lastMultiplier);
                 if(caps&&hints)m=std::min(m,caps->fgMaxMultiplier(o.settings.frameGenerationBackend,*hints));
                 if(o.settings.frameGenerationBackend==veyra::engine::FrameGenerationBackend::Dlss&&m==5)m=4;
                 o.settings.multiplier=std::max(2u,m);
             }
-            reflectDock();win.notify(Action::ToggleFrameGeneration);break;
-        case Mute:o.mute=!o.mute;reflectDock();win.notify(Action::ToggleMute);break;
-        case VolDown:case VolUp:o.volume=std::clamp(o.volume+(id==VolUp?.05f:-.05f),0.f,1.f);reflectDock();win.notify(Action::ApplyOptions);break;
+            reflectDock(Flow);win.notify(Action::ToggleFrameGeneration);break;
+        case Mute:o.mute=!o.mute;reflectDock(Mute);win.notify(Action::ToggleMute);break;
+        case VolDown:case VolUp:o.volume=std::clamp(o.volume+(id==VolUp?.05f:-.05f),0.f,1.f);reflectDock(id);win.notify(Action::ApplyOptions);break;
         case Full:win.setFullscreen(!win.fullscreen_);win.notify(Action::ToggleFullscreen);break;
         case Settings:win.openSettings();break;
         case SwitchProfile:selectDevice(false);break;
-        case Rescan:win.notify(Action::Refresh);break;
+        case Rescan:if(win.callback_){Options p=formOptions();p.formatKey=formFormatKey();win.callback_(Action::Refresh,p);}break;
         case Folder:win.notify(Action::ChooseFolder);break;
         case Apply:if(!applyForm())return;
             [[fallthrough]];
-        case Cancel:ShowWindow(win.settings_,SW_HIDE);SetFocus(win.root_);break;
+        case Cancel:endForm();ShowWindow(win.settings_,SW_HIDE);SetFocus(win.root_);break;
         default:
             if(id>=TabDev&&id<TabDev+pageCount){switchPage(id-TabDev);break;}
             return;
@@ -1279,14 +1389,17 @@ struct Window::Impl {
     }
     // Dock changes while the modeless settings form is open: update its
     // fields too, so Apply does not write the stale form values back.
-    void reflectDock(){
+    void reflectDock(int id){
         if(!win.settings_||!IsWindowVisible(win.settings_))return;
         const auto& o=win.options_;
+        if(draft&&(draft->deviceId!=o.deviceId||draft->profile!=o.profile))return;
         const bool wasSync=sync;sync=true;
-        setToggle(SrOn,o.settings.sr);setToggle(MuteToggle,o.mute);
-        setText(ctrl(Volume),std::to_wstring((int)std::lround(100*o.volume)));
-        rebuildMultipliers(veyra::engine::FrameGenerationBackend(chosenValue(FgBackend,int(o.settings.frameGenerationBackend))),
-                           std::max(1u,o.settings.multiplier));
+        if(id==Sr)setToggle(SrOn,o.settings.sr);
+        if(id==Noise)setToggle(Nr,o.settings.nr);
+        if(id==Mute)setToggle(MuteToggle,o.mute);
+        if(id==VolDown||id==VolUp)setText(ctrl(Volume),std::to_wstring((int)std::lround(100*o.volume)));
+        if(id==Flow)rebuildMultipliers(veyra::engine::FrameGenerationBackend(chosenValue(FgBackend,int(o.settings.frameGenerationBackend))),
+                                      std::max(1u,o.settings.multiplier));
         sync=wasSync;
     }
     void updateToast(const std::wstring& t) {
@@ -1302,9 +1415,10 @@ struct Window::Impl {
             CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,CW_USEDEFAULT,win.root_,nullptr,win.instance_,nullptr);
         if(!tooltip)return;
         SendMessageW(tooltip,TTM_SETMAXTIPWIDTH,0,240);
-        static const wchar_t* tips[]={L"将当前画面保存为 PNG（不含 OSD）",L"录制原始游玩片段（再次点击停止）",
-            L"开关配置档选定的超分算法（仅放大时生效）",L"开关补帧；过载暂停时点击重试",L"静音/取消静音",L"减小音量",
-            L"增大音量",L"全屏游玩（F11）",L"视频、裁切、音频与同步设置（F2）"};
+        static const wchar_t* tips[]={L"选择视频设备；可一并设置分辨率、帧率、像素格式与采集音频",L"设置采集分辨率与帧率",L"设置采集帧率与像素格式",
+            L"左键开关超分；右键设置算法与目标分辨率",L"左键开关补帧；右键设置方式、倍率与质量",L"左键开关 AI 降噪；右键设置运行库与强度",
+            L"将当前画面保存为 PNG（不含 OSD）",L"录制处理后的画面与声音（再次点击停止）",L"左键静音；右键设置声音",L"减小音量",
+            L"增大音量",L"全屏游玩（F11）",L"全部设置（F2）"};
         for(size_t k=0;k<std::size(dockIds);++k){
             TOOLINFOW ti{}; ti.cbSize=sizeof(ti);ti.uFlags=TTF_SUBCLASS;
             ti.hwnd=win.menu_;ti.uId=dockIds[k];ti.rect=hit[k];ti.lpszText=const_cast<wchar_t*>(tips[k]);
@@ -1386,7 +1500,8 @@ void Window::positionDock(){
     int w=v.right-v.left,h=v.bottom-v.top;if(w<=0||h<=0)return;
     auto px=[&](int a){return impl_->px(a);};
     int dw=px(30);for(int x:dockWidths)dw+=px(x);
-    dw=std::min(std::max(w-px(12),1),dw);const int dh=std::min(px(57),h);
+    dw=std::min(std::max(w-px(12),1),dw);
+    const int dh=std::min(px(dw<px(700)?110:57),h);
     // In a normal window the pill's axis sits 8 DIP above the video edge.
     // At a work-area/full-screen boundary pull it inward to keep it clickable.
     int x=v.left+(w-dw)/2,y=v.bottom-px(8)-dh/2;
@@ -1399,6 +1514,7 @@ void Window::positionDock(){
     RECT prev{};GetWindowRect(menu_,&prev);
     SetWindowPos(menu_,nullptr,x,y,dw,dh,SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOOWNERZORDER);
     if(prev.right-prev.left!=dw||prev.bottom-prev.top!=dh)impl_->layoutDock();
+    if(settings_&&impl_->floatingSettings&&IsWindowVisible(settings_))impl_->fitSettings(windowDpi(menu_),v,false);
 }
 void Window::setCapabilities(const capplayer::Capabilities* caps,const capplayer::FgRuntimeHints* hints){
     impl_->caps=caps;impl_->hints=hints;
@@ -1411,10 +1527,19 @@ void Window::setOptions(const Options&o){
     if(settings_&&!IsWindowVisible(settings_))impl_->syncForm();
     InvalidateRect(menu_,nullptr,FALSE);impl_->updateVisibility();
 }
+void Window::setPreviewOptions(const Options& o){
+    if(!impl_->draft)return; // a reply after Cancel must not reopen the form
+    impl_->draft=o;
+    // A previously previewed device could have been reconnected or changed
+    // its modes. Never display a pre-switch list while its probe is pending.
+    if(o.deviceId!=options_.deviceId)impl_->formatLists.erase(o.deviceId);
+    impl_->syncForm();
+}
 void Window::setStatus(const Status&s){
     bool audioChange=s.audioMessage!=status_.audioMessage;
     bool changedState=s.live!=status_.live || s.message!=status_.message;
-    bool changedDock=s.recording!=status_.recording || s.flowActive!=status_.flowActive || s.srActive!=status_.srActive;
+    bool changedDock=s.recording!=status_.recording || s.flowActive!=status_.flowActive || s.srActive!=status_.srActive ||
+        s.nrActive!=status_.nrActive || s.sourceFps!=status_.sourceFps;
     status_=s;
     if(!menu_)return;
     if(changedState){impl_->updateVisibility();InvalidateRect(impl_->empty,nullptr,FALSE);}
@@ -1423,21 +1548,33 @@ void Window::setStatus(const Status&s){
     if(audioChange&&settings_)impl_->setFormText(AudioState,s.audioMessage);
 }
 void Window::setDevices(const Devices& d){
+    if(devices_==d)return;
     devices_=d;
-    if(settings_&&!IsWindowVisible(settings_))impl_->syncForm();
-    else if(settings_){
-        std::vector<Impl::Choice> list{{-1,L"",L"自动选择视频设备"}};
-        for(const auto& x:d)list.push_back({0,x.first,x.second});
-        impl_->setChoices(Dev,list,-1,options_.deviceId);
-    }
+    if(settings_)impl_->syncDeviceList(impl_->formOptions().deviceId);
 }
 void Window::setFormats(const std::vector<veyra::source::CaptureFormat>& f,const std::wstring& note){
-    impl_->formats=f;impl_->formatNote=note;
-    if(settings_)impl_->syncFormats(options_.formatKey);
+    setFormatsFor(options_.deviceId,f,note);
+}
+void Window::setFormatsFor(const std::wstring& device,const std::vector<veyra::source::CaptureFormat>& f,const std::wstring& note){
+    impl_->formatLists[device]={f,note};
+    if(device==impl_->formOptions().deviceId){
+        // Keep an edited format across rescans; the profile value is only
+        // the initial selection, not a source of truth while the form is open.
+        const auto key=settings_&&impl_->draft?impl_->formFormatKey():impl_->formOptions().formatKey;
+        if(impl_->draft)impl_->draft->formatKey=key;
+        if(settings_)impl_->syncFormats(key);
+    }
+    if(menu_)InvalidateRect(menu_,nullptr,FALSE);
 }
 void Window::setAudioInputs(const Devices& i){
+    if(impl_->audioInputs==i)return;
     impl_->audioInputs=i;
-    if(settings_&&!IsWindowVisible(settings_))impl_->syncForm();
+    if(settings_){
+        const auto& o=impl_->formOptions();
+        const int mode=impl_->draft?impl_->chosenValue(CapAudio,o.audio):o.audio;
+        const auto path=impl_->draft?impl_->chosenKey(CapAudio):o.audioPath;
+        impl_->syncAudioInputs(mode,path);
+    }
 }
 void Window::setAudioOutputs(const Devices& o){
     impl_->audioOutputs=o;
@@ -1465,10 +1602,27 @@ void Window::showMenu(bool show){
     }
     impl_->updateVisibility();
 }
-void Window::openSettings(){
+void Window::openSettings(int page,bool floating,int focus){
     if(!settings_)impl_->createSettings();
     if(!settings_)return;
-    impl_->syncForm();ShowWindow(settings_,SW_SHOW);SetForegroundWindow(settings_);SetFocus(impl_->ctrl(TabDev+impl_->page));
+    const bool visible=IsWindowVisible(settings_)!=FALSE;
+    if(!visible)impl_->beginForm();
+    if(floating!=impl_->floatingSettings){
+        impl_->floatingSettings=floating;
+        SetWindowLongPtrW(settings_,GWL_STYLE,WS_POPUP|WS_CLIPCHILDREN|(visible?WS_VISIBLE:0)|(floating?0:WS_CAPTION|WS_SYSMENU));
+        SetWindowLongPtrW(settings_,GWL_EXSTYLE,WS_EX_CONTROLPARENT|(floating?WS_EX_TOOLWINDOW:WS_EX_DLGMODALFRAME));
+        SetWindowPos(settings_,nullptr,0,0,0,0,SWP_NOSIZE|SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+    }
+    RECT anchor{};GetWindowRect(root_,&anchor);
+    impl_->fitSettings(windowDpi(root_),anchor,true);
+    impl_->switchPage(page<0?impl_->page:page);
+    if(floating)showMenu(true);
+    ShowWindow(settings_,SW_SHOW);SetForegroundWindow(settings_);
+    if(focus==CapRate&&!IsWindowEnabled(impl_->ctrl(CapRate))){
+        focus=CapRes;
+        if(impl_->formFormats().formats.size())impl_->setFormText(CapNote,L"请先选择分辨率，再选择该分辨率支持的帧率。");
+    }
+    SetFocus(impl_->ctrl(focus?focus:TabDev+impl_->page));
     notify(Action::OpenSettings);
 }
 void Window::setFullscreen(bool e){
@@ -1493,6 +1647,7 @@ int Window::run(){
     while((rc=GetMessageW(&m,nullptr,0,0))>0){
         if(settings_&&IsWindowVisible(settings_)&&(m.hwnd==settings_||IsChild(settings_,m.hwnd))){
             if(m.message==WM_KEYDOWN && m.wParam==VK_ESCAPE){impl_->command(Cancel,0);continue;}
+            if(m.message==WM_KEYDOWN && m.wParam==VK_F2){openSettings();continue;}
             if(IsDialogMessageW(settings_,&m))continue;
         }
         TranslateMessage(&m);DispatchMessageW(&m);
@@ -1619,6 +1774,21 @@ LRESULT CALLBACK Window::panelProc(HWND h,UINT msg,WPARAM wp,LPARAM lp){
     case WM_COMMAND:
         if(h==self->settings_){if(LOWORD(wp)==IDCANCEL)i.command(Cancel,0);else if(LOWORD(wp)==IDOK)i.command(Apply,0);else i.command(LOWORD(wp),HIWORD(wp));return 0;}break;
     case WM_CLOSE:if(h==self->settings_){i.command(Cancel,0);return 0;}break;
+    case WM_CONTEXTMENU:
+        if(h==self->menu_){
+            POINT pt{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
+            if(pt.x==-1&&pt.y==-1)return 0;
+            ScreenToClient(h,&pt);int index=i.indexAt(pt);
+            if(index>=0)switch(dockIds[index]){
+                case Source:case Resolution:case FrameRate:i.command(dockIds[index],0);break;
+                case Sr:self->openSettings(2,true,SrAlgo);break;
+                case Flow:self->openSettings(3,true,FgBackend);break;
+                case Noise:self->openSettings(1,true,NrRuntimeBox);break;
+                case Mute:self->openSettings(5,true,AudioOut);break;
+                default:break;
+            }
+            return 0;
+        }break;
     case WM_MOUSEMOVE:
         if(h!=self->settings_)i.pointerMove(h,lp);
         if(h==self->menu_){

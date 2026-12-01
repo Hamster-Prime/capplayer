@@ -1,0 +1,446 @@
+{
+  "source": "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/tag/v1.1.4",
+  "sdkArchiveSha256": "0216556bfb0e243cec30004a2a98d38f4e3f7406cb7938e3c1b85c758e95d952",
+  "files": [
+    {
+      "path": "include/FidelityFX/gpu/ffx_common_types.h",
+      "sha256": "a19560f837c09f0c990e98b5925b731135d908e372af41c5895cbfa70cc9e5c8"
+    },
+    {
+      "path": "include/FidelityFX/gpu/ffx_core.h",
+      "sha256": "e439aa5f516b2d2ebf070ff1d24561f04fa5f00262a2e4f760764a7d07de7997"
+    },
+    {
+      "path": "include/FidelityFX/gpu/ffx_core_cpu.h",
+      "sha256": "bdb58574cf3ba80803c4198b4661e3a1cd63c877d59833f22bf15962b164a7fe"
+    },
+    {
+      "path": "include/FidelityFX/gpu/ffx_core_gpu_common.h",
+      "sha256": "0e3c50cb0b4592c051d87e028a1dfa54fbd097942ebb3146964db801dec095d0"
+    },
+    {
+      "path": "include/FidelityFX/gpu/ffx_core_gpu_common_half.h",
+      "sha256": "d10466cbf027c8c23858a25f8e8cbbbf521d29f373db663c9354221651e9a498"
+    },
+    {
+      "path": "include/FidelityFX/gpu/ffx_core_hlsl.h",
+      "sha256": "98722d4b1331c437f5aee645e6f12ed722b721f2ffcb0ec523ee817857f394c7"
+    },
+    {
+      "path": "include/FidelityFX/gpu/ffx_core_portability.h",
+      "sha256": "a7c3a1c213ec083bec401181036cffe7a222af2c430c0bab6bd8c14e83e8a567"
+    },
+    {
+      "path": "include/FidelityFX/gpu/opticalflow/ffx_opticalflow_callbacks_hlsl.h",
+      "sha256": "9161766e8f639d573591362822b4ff6a06dbbbda4e412ce80d6b7fb12504260b"
+    },
+    {
+      "path": "include/FidelityFX/gpu/opticalflow/ffx_opticalflow_common.h",
+      "sha256": "9d4b9466bf831e7d4a9c1c3e5e61af4977582c4e24439751eca8b866feadb33a"
+    },
+    {
+      "path": "include/FidelityFX/gpu/opticalflow/ffx_opticalflow_compute_luminance_pyramid.h",
+      "sha256": "c5cda3dbbceffe27b9837952b04440a3095fb16fbe15092f8568b5b78f6c6d69"
+    },
+    {
+      "path": "include/FidelityFX/gpu/opticalflow/ffx_opticalflow_compute_optical_flow_v5.h",
+      "sha256": "8360c1840cb067b47485cbef4853392eae5f8826e9de17fa50af746502acb7a0"
+    },
+    {
+      "path": "include/FidelityFX/gpu/opticalflow/ffx_opticalflow_compute_scd_divergence.h",
+      "sha256": "c254d8777507fccfaffdcaad304d5bd484473c0b19f38e35a3d05396537aa7b6"
+    },
+    {
+      "path": "include/FidelityFX/gpu/opticalflow/ffx_opticalflow_filter_optical_flow_v5.h",
+      "sha256": "b4818d2e0ad597d2dcfee9c3d4f2b513f483cebb94098012ececc01a7c126a61"
+    },
+    {
+      "path": "include/FidelityFX/gpu/opticalflow/ffx_opticalflow_generate_scd_histogram.h",
+      "sha256": "0c941d937d2dcb87e423016fb41fe24c39e6b4884c74445e41a276cb282f2351"
+    },
+    {
+      "path": "include/FidelityFX/gpu/opticalflow/ffx_opticalflow_prepare_luma.h",
+      "sha256": "6f3cec87a8ad0d68c2d8bd78e8b0862eea7143e708580946eea85cfbfe5a32a4"
+    },
+    {
+      "path": "include/FidelityFX/gpu/opticalflow/ffx_opticalflow_resources.h",
+      "sha256": "cbb2a75305c6bb45d8efd2dd5b4e471529afed9005a8003eed39a330f2cfa079"
+    },
+    {
+      "path": "include/FidelityFX/gpu/opticalflow/ffx_opticalflow_scale_optical_flow_advanced_v5.h",
+      "sha256": "8e1f3d2e2b98a25e836e1dadb97fcbba5b0b126a2113f1551be45cdc1e696d4d"
+    },
+    {
+      "path": "include/FidelityFX/gpu/spd/ffx_spd.h",
+      "sha256": "d276f32ee18948cb053c991f3c8821f9664c93f12cb2483dd2978f333bca67b2"
+    },
+    {
+      "path": "include/FidelityFX/host/backends/dx12/d3dx12.h",
+      "sha256": "2d1904bea11d84f336cc6836db8e6190deb3f337aa5eb1f5f8ac1eb0a38a4e0d"
+    },
+    {
+      "path": "include/FidelityFX/host/backends/dx12/ffx_dx12.h",
+      "sha256": "10046c97fde8e77314279814517cabb1128b333cb5799dd92b1c4cf6078d32c0"
+    },
+    {
+      "path": "include/FidelityFX/host/backends/dx12/license.txt",
+      "sha256": "f47a55fc1b4fff0e485a4e88af3d14834c05b96f84be28ed86e5541244fea355"
+    },
+    {
+      "path": "include/FidelityFX/host/ffx_assert.h",
+      "sha256": "d64fb7b916773d2ac96903fc699e438099b8702ecf5ce7aba051bd7e0a109ee1"
+    },
+    {
+      "path": "include/FidelityFX/host/ffx_error.h",
+      "sha256": "511ba2b3d99aaa3ac450de7c548244647df146939a7de105bd85713bde4a36c0"
+    },
+    {
+      "path": "include/FidelityFX/host/ffx_interface.h",
+      "sha256": "0b012be0256c47663905e51fa31873f8bf2c5536c40211e1b01cf117eb5988d6"
+    },
+    {
+      "path": "include/FidelityFX/host/ffx_message.h",
+      "sha256": "48c125292b054be1ad208e36b24fb174a9cae80a3fd780a2cb52c4674e6bf4fe"
+    },
+    {
+      "path": "include/FidelityFX/host/ffx_opticalflow.h",
+      "sha256": "efe99c1a3ea28b7378ed65be369a6582bbe2eaf36d37cbd40bf740bdc224bd78"
+    },
+    {
+      "path": "include/FidelityFX/host/ffx_types.h",
+      "sha256": "057535d46b7241bb25163a21dc4e59b0029f2d3da6a474b1c1028f921d5eb6f8"
+    },
+    {
+      "path": "include/FidelityFX/host/ffx_util.h",
+      "sha256": "efe50400378277356116f0a3989ec69367b08aaae65892fdf3a4cf931a4c7bb8"
+    },
+    {
+      "path": "libs/pix/FFX_SDK_README.md",
+      "sha256": "bc890b09def9f0dc8904067fcb7bc4a155f9ee49fdc5a522d36172bfe0cc9f9b"
+    },
+    {
+      "path": "libs/pix/PIXEvents.h",
+      "sha256": "0e760cbf1a183f30d9550f26d68f25851bb218ff5d60ef90e6aeac3a73660ba9"
+    },
+    {
+      "path": "libs/pix/PIXEventsCommon.h",
+      "sha256": "7e2159f6e489b61f0473c1433874a41a895e76be0778048562d6d74e660f4fcd"
+    },
+    {
+      "path": "libs/pix/PIXEventsLegacy.h",
+      "sha256": "e7380ce6e3c44f34097ca503fa1e1ce8d8f162a60a1fce902b9644c5300c0968"
+    },
+    {
+      "path": "libs/pix/pix3.h",
+      "sha256": "a2bdbc94d1ff972a1ebece16272b8922283b8aa3fa075de9763a03b296b025e1"
+    },
+    {
+      "path": "libs/pix/pix3_win.h",
+      "sha256": "88ff55e246a3806e2dc4613ca214317421bbb220227564f388ce01c505b4b5e1"
+    },
+    {
+      "path": "src/backends/dx12/ffx_dx12.cpp",
+      "sha256": "3bad3a805daead55b061f8594e7fb789991eb466852757cf508ec425fc7066aa"
+    },
+    {
+      "path": "src/backends/dx12/shaders/opticalflow/ffx_opticalflow_compute_luminance_pyramid_pass.hlsl",
+      "sha256": "6e999ff6bd10879e015119fdc92403e358a1f772429890dbe3b655bded141b52"
+    },
+    {
+      "path": "src/backends/dx12/shaders/opticalflow/ffx_opticalflow_compute_optical_flow_advanced_pass_v5.hlsl",
+      "sha256": "c6729ee9032ab6d2e05d567c147b7cb6d4aa7f3b58701057bf6805f277166032"
+    },
+    {
+      "path": "src/backends/dx12/shaders/opticalflow/ffx_opticalflow_compute_scd_divergence_pass.hlsl",
+      "sha256": "f6172f5d4cf8bf732e0e041dcb98fa07fce408de328e61dd29bb0314b753fe94"
+    },
+    {
+      "path": "src/backends/dx12/shaders/opticalflow/ffx_opticalflow_filter_optical_flow_pass_v5.hlsl",
+      "sha256": "fdd674553f1af0dbb369db419aacde4b15c81a585bb9bdd7a82c7e3fc1ae1d1d"
+    },
+    {
+      "path": "src/backends/dx12/shaders/opticalflow/ffx_opticalflow_generate_scd_histogram_pass.hlsl",
+      "sha256": "9b823a2a9a718d59a91643b7d0264d4fe1a153275af9a40146779c7919bafd7e"
+    },
+    {
+      "path": "src/backends/dx12/shaders/opticalflow/ffx_opticalflow_prepare_luma_pass.hlsl",
+      "sha256": "8025aa36539f2f0fe0d084e22556c5d574129c9514f779ab1236e4dfb27a4473"
+    },
+    {
+      "path": "src/backends/dx12/shaders/opticalflow/ffx_opticalflow_scale_optical_flow_advanced_pass_v5.hlsl",
+      "sha256": "2df837bc4eec19aebcb47916190aaad624016015eea2ba0db224cb9ed2a258dd"
+    },
+    {
+      "path": "src/backends/shared/blob_accessors/ffx_opticalflow_shaderblobs.cpp",
+      "sha256": "5455c1b000b33ffbe3bcaf236c99e77e3d7e35fb52b0179e8e29da7a0b0c9d81"
+    },
+    {
+      "path": "src/backends/shared/blob_accessors/ffx_opticalflow_shaderblobs.h",
+      "sha256": "2cf1a06cf615c30a86ba56575c6c4876bfe79a4ccaa6d01dae5a7979261ed366"
+    },
+    {
+      "path": "src/backends/shared/ffx_shader_blobs.cpp",
+      "sha256": "cdd8bd85bec136aca6c3dcb0e51ab7152b7af093445b14786a7ab7bd3b5c164a"
+    },
+    {
+      "path": "src/backends/shared/ffx_shader_blobs.h",
+      "sha256": "d139f399b80ebf2f232c3fd64139edd1ea62f4d5f28ff144c3971fffdc5771a4"
+    },
+    {
+      "path": "src/components/opticalflow/ffx_opticalflow.cpp",
+      "sha256": "4ffe3b19a4d1dea4f59e08cf2311441c6f3fc847c8ee161343a6aede5b5abb07"
+    },
+    {
+      "path": "src/components/opticalflow/ffx_opticalflow_private.h",
+      "sha256": "7ec5a22c60d5525b1276442e6793c70b0f9ca7770484a4cef1b37031b27a9215"
+    },
+    {
+      "path": "src/shared/ffx_assert.cpp",
+      "sha256": "c84efb3fe942e3c80b6a595cc68e580154d2380717a88f2ac37939e156b27952"
+    },
+    {
+      "path": "src/shared/ffx_breadcrumbs_list.cpp",
+      "sha256": "fbe34fcdda7db272b7cdb97619ba4d800829fcbabd42cac6e9862d7f898de14a"
+    },
+    {
+      "path": "src/shared/ffx_breadcrumbs_list.h",
+      "sha256": "06c6a58888cbb0d9a74b330682adf3ad0a50d4aea8bce8e69e52c2e5b9c724e6"
+    },
+    {
+      "path": "src/shared/ffx_message.cpp",
+      "sha256": "96c5a2d576f0688aa77249bf9a85ff8ce3e85c874ccc3d7d4201693f95818811"
+    },
+    {
+      "path": "src/shared/ffx_object_management.cpp",
+      "sha256": "607b93de58b16eaa891056b6664d719699c83f8ba9e039aa1a9e44fcecd1ab09"
+    },
+    {
+      "path": "src/shared/ffx_object_management.h",
+      "sha256": "e388d1af28f4d3f7388e524257b9692be867884cff720414031d9768995bf223"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_compute_luminance_pyramid_pass_16bit_18c368aabcda81602b88937ec7d5813e.h",
+      "sha256": "cfadeb5fbfc436ab29fbabc53da48f18a0d9492e94fdde3891aa8cfb3193b762"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_compute_luminance_pyramid_pass_16bit_permutations.h",
+      "sha256": "b4c787e93767bb1c2d117bbdf8f9941e3c906934d6d9a3c3ff5e5a67e6e6d5ac"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_compute_luminance_pyramid_pass_f0dedf1429071e07a81b83e865ad7978.h",
+      "sha256": "b4f77291b30d850219100e7c2052e3bd0e9e229396aa043356dc50e99616c04a"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_compute_luminance_pyramid_pass_permutations.h",
+      "sha256": "265bbb58ff5e6ab532aaa66d93dca3f64f284abdb21d81c860927a702fefdbd9"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_compute_luminance_pyramid_pass_wave64_16bit_03c8f4a8ab960f0944de1aa67c522d4a.h",
+      "sha256": "6381419802b45e8c74d312edfdb12111bf49c554c1d51da177abee4de29180f0"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_compute_luminance_pyramid_pass_wave64_16bit_permutations.h",
+      "sha256": "4b876c4ac5cb3e88cadf0b6af88a16ccaa8476cf1f6e6ef4df5f81233098487e"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_compute_luminance_pyramid_pass_wave64_76eeafc7d0295d74722b92a7d3d7dc69.h",
+      "sha256": "a2b74c52a21ecc2febbdc8483a971c707e25a1cba764f8254c25d27206ae1633"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_compute_luminance_pyramid_pass_wave64_permutations.h",
+      "sha256": "2f833b1182ced1e8c4bf583c8b372dcd5075bb7a965639898310e54b996969c1"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_compute_optical_flow_advanced_pass_v5_16bit_ced703deadfc9c8c8f5f520e46e7b2a7.h",
+      "sha256": "4b6686816851a2b5e49d3caa05a9af4c31a1e3fe9961a2be2aee57e1713c802b"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_compute_optical_flow_advanced_pass_v5_16bit_permutations.h",
+      "sha256": "3c600088ec9b05316f170bf7ceea570b72bd650c6bccbe904a19b25316d7d21a"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_compute_optical_flow_advanced_pass_v5_4beede454b3ad28229c8d7795f0cffbb.h",
+      "sha256": "c7df32f6ccaa7fd3f47db90cc8d0a293a4fa271726a894b8042ddd60a089735c"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_compute_optical_flow_advanced_pass_v5_permutations.h",
+      "sha256": "f9960d4c367dcee2788dfb4575ba5b3c0f6ea7fb974df744589157f442f37d91"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_compute_optical_flow_advanced_pass_v5_wave64_16bit_03a487300a65ad4af71be5ee58123337.h",
+      "sha256": "acf199a36667ec80eb2198946a332fdfe8b88bfc7be77f5f887473297628ffa9"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_compute_optical_flow_advanced_pass_v5_wave64_16bit_permutations.h",
+      "sha256": "4f1b2cede5a1436f97b554194b88591067072ff5bacb3b29de15dc3c7473506a"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_compute_optical_flow_advanced_pass_v5_wave64_2223030d42720d15d2e0ab05d103bdf3.h",
+      "sha256": "c115d8d4ffa8190d5555f302fa04a3ad306a66b95e8446783f4bd97a7cadbb2e"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_compute_optical_flow_advanced_pass_v5_wave64_permutations.h",
+      "sha256": "5a262eb5581bbc314b3358286505393b315f57070d646636100f314ad6cdebc5"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_compute_scd_divergence_pass_16bit_bfb9ba4efd21fd73fbd2b3322138613f.h",
+      "sha256": "4c132ffb6ea621e859c3035aebcfcef203970321bc77cb768310b6e7aac5fc40"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_compute_scd_divergence_pass_16bit_permutations.h",
+      "sha256": "c16eb06941a63125eae099ba556597b34fd20c6dbb03398ff58116d437d10941"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_compute_scd_divergence_pass_f53c5f5ba2588fa03c4cfbf66dffbb56.h",
+      "sha256": "e3fd31bf1a47fdc3338fcd1ff3c90aa01df94d0221543a8ed43ef8b7f645457b"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_compute_scd_divergence_pass_permutations.h",
+      "sha256": "62a7909d30860e41c909396620d00903f91a596c16db959741d94462fbe1843f"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_compute_scd_divergence_pass_wave64_16bit_4dbfd19f75051b65ad42a974d7d62a00.h",
+      "sha256": "01eb939d662658977ed2b4f59acfd5479263df77977d7e3530c91ffc35cbeb24"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_compute_scd_divergence_pass_wave64_16bit_permutations.h",
+      "sha256": "a636181e0398e560ba3ff7f001b8e9f82fc1d06fc1f6f03958b2a0d955faed16"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_compute_scd_divergence_pass_wave64_90e35ef50630d69ed9b4d309c60f9164.h",
+      "sha256": "6ad24ae6385ffff7980b613f468df56dc1ece41d2c6783633636b48f21da2f65"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_compute_scd_divergence_pass_wave64_permutations.h",
+      "sha256": "795e256ed71c55165fdead5c6faa95a977804f57c3b6fc69318a757e91cc0d6d"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_filter_optical_flow_pass_v5_16bit_da9eccaa31291d4e782ff1ee9d919aea.h",
+      "sha256": "a34b65126def4de05fa68231e888ac2d2261e87aad38210a731c39a453360442"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_filter_optical_flow_pass_v5_16bit_permutations.h",
+      "sha256": "d6061009d71c5392e443b41c48a8b723b0d12f9bf060e0dc87f26e74dd4e468c"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_filter_optical_flow_pass_v5_52f80e43d0b9d12409b04233ad7c278c.h",
+      "sha256": "31c1b6fe27c7b06b91b9a2c4f2c378a037b62b4e8630eede39243ee6b33b6e60"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_filter_optical_flow_pass_v5_permutations.h",
+      "sha256": "5acf08bfb136b8d3b5aea78848252c9ffaaf95a4f2fa75cb34186ff2fee39db8"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_filter_optical_flow_pass_v5_wave64_16bit_295606565dd86a7ca5eb6aedb9dad250.h",
+      "sha256": "e9ed8ac77218de79a472b23f3c6ce1fd5db7eb8eb4d37bd070a5c599b9efcb14"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_filter_optical_flow_pass_v5_wave64_16bit_permutations.h",
+      "sha256": "6a3d76de80d48df67551faead9386d3a75852808c130c1ab082c137ca10a2a79"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_filter_optical_flow_pass_v5_wave64_fd83062aa02d1f6eda20ae88053d9390.h",
+      "sha256": "5f04fd64c08cd111416503c0d92c4bf4bed42c1d0e080981e6609833b8483a74"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_filter_optical_flow_pass_v5_wave64_permutations.h",
+      "sha256": "defc4dbc26252916b5148bd556bbfb01fb6daf910b544ef4946e12e6eb104963"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_generate_scd_histogram_pass_16bit_d1472468d8878cf6d140582f8d459d5b.h",
+      "sha256": "38bc5b2ef86070a7c644cdef92fbae9016c816c63187c1a230708ee7c3e4eec7"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_generate_scd_histogram_pass_16bit_permutations.h",
+      "sha256": "274d3208da4872550e402f0afe0fc6dd141557a4833c627da4041a3ab1d973aa"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_generate_scd_histogram_pass_8c1bb7b556431b592ed7a835c49446a4.h",
+      "sha256": "e9d53337dbb3b7dc26e5979817b6e85e673a6c5c3acc3d66ccac62ccfd40115b"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_generate_scd_histogram_pass_permutations.h",
+      "sha256": "74e79a2b663da3a3f91a2f5b90a3fc86f0a5d7ec68d17e999aee73b894c217ff"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_generate_scd_histogram_pass_wave64_0d329e15c6e048527af3345bce6d3c1c.h",
+      "sha256": "f53cd8c0b26d7890f7d891addeec406b4c9c91e53ccccbec4d2f2b43947c3dac"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_generate_scd_histogram_pass_wave64_16bit_b47c191560b8b3647af329ef5870c50e.h",
+      "sha256": "da7f45333612aa0ad90147b1a5834f0f018e91e4481a6ec3fedf5efd95218d78"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_generate_scd_histogram_pass_wave64_16bit_permutations.h",
+      "sha256": "726ae4dfc4165966a8eed435e9073ebb2ffdc9ed753938f085f7c9caa71cdf01"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_generate_scd_histogram_pass_wave64_permutations.h",
+      "sha256": "c53b5b5cc7a1a744950be01b073385204f0662af0af31256d2e9b0e1149d6f81"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_prepare_luma_pass_16bit_a9bf2bccf384e00cd5a4173054c66b81.h",
+      "sha256": "9c010d2d93c85c66c0b1eac50f52aa977c8882ee8316b453fe2fb7ecfef4dbbc"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_prepare_luma_pass_16bit_permutations.h",
+      "sha256": "e3e7eeb56b07385708f4fb2acf06520acf2f029bdfc23bd78eb2be2fda08b81d"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_prepare_luma_pass_e23d30045389da741831fe8f817e6f56.h",
+      "sha256": "0f68ba6b765adf76d174cf790b64edebcb432b93135d8d1e1d85e9580efc72b3"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_prepare_luma_pass_permutations.h",
+      "sha256": "e6a96b2faa86cbc2d2ee8c8d0bda0d1aa0746c630c9aa279e96df5521dfde8db"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_prepare_luma_pass_wave64_16bit_53ffe514fe323cce8bac8301b5065343.h",
+      "sha256": "cc6159e60e9070706a7ac3b9e0f4e5b3d5257918958cd41e90296d0b7afa6932"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_prepare_luma_pass_wave64_16bit_permutations.h",
+      "sha256": "876a6d9f417da3edcada641a21607b877431caa6e551421810e04ece79c6a6e6"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_prepare_luma_pass_wave64_f62d7638be80da824c6c7591f7d3ed74.h",
+      "sha256": "9e846654345e3a85dec40f8508eee843260599352524b8c32814e6c7015cb87f"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_prepare_luma_pass_wave64_permutations.h",
+      "sha256": "d6216ac03e9bb8c1b49b7006bc26e66a44997a733c39c6e9e23a26e4687136b6"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_scale_optical_flow_advanced_pass_v5_05f3a213d1d963a01eab090dbf6f1bef.h",
+      "sha256": "ec11625d4783599f10bb3fac2eef77b794fa3566dd9047593a217de359362656"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_scale_optical_flow_advanced_pass_v5_16bit_5a897b28f8d5af50e0022d8ea12dd2d8.h",
+      "sha256": "cb96c69d477f6c866c90961bd5e156ce1b5b403e49f9b72aeb2ae78b64fa901b"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_scale_optical_flow_advanced_pass_v5_16bit_permutations.h",
+      "sha256": "53ee3e2d4d4a4055201a612e2b9c446dff7bdf6e067519dbae7427210843099a"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_scale_optical_flow_advanced_pass_v5_permutations.h",
+      "sha256": "cf26f548f9d6d877177f5f0e14f14b87c074798d252a0bc1bd784536c4683cb5"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_scale_optical_flow_advanced_pass_v5_wave64_16bit_0638d2d74a8808ff99869ad1c169b00d.h",
+      "sha256": "bdcab71b3bd9813406d2448257b963aead40cacaac49b6b523f813526f2abe6e"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_scale_optical_flow_advanced_pass_v5_wave64_16bit_permutations.h",
+      "sha256": "90ede1be70f3382dab1d04dfdc7321592e87e886c64ccb3f2e9ff66173bd5569"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_scale_optical_flow_advanced_pass_v5_wave64_4b8dd7249a9c97962990a3004311ebe5.h",
+      "sha256": "6c72e639fec9a53f6d1bd3a4f7d8f4c0a6a5ce9a25acf25533744a905ae38c46"
+    },
+    {
+      "path": "shaders/ffx_opticalflow_scale_optical_flow_advanced_pass_v5_wave64_permutations.h",
+      "sha256": "f21b96cd16f6f30b43a0b98d1f0d62f0feafa25a9f67adfb7d23c9b23f961933"
+    }
+  ]
+}

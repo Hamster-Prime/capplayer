@@ -9,7 +9,6 @@ endif()
 
 set(VEYRA_TP "${CMAKE_CURRENT_SOURCE_DIR}/../third_party_local")
 set(VEYRA_DLSS_SDK_ROOT "${VEYRA_TP}/nvidia/DLSS" CACHE PATH "NVIDIA DLSS SDK root")
-set(VEYRA_NVOF_SDK_ROOT "${VEYRA_TP}/nvidia/Optical_Flow_SDK_5.0.7" CACHE PATH "NVIDIA Optical Flow SDK root (developer download)")
 set(VEYRA_NVENC_HEADERS_ROOT "${VEYRA_TP}/nvidia/nv-codec-headers-13.0" CACHE PATH "nv-codec-headers n13.0.19.1")
 set(VEYRA_XESS_ROOT "${VEYRA_TP}/intel/xess-3.0.2" CACHE PATH "Intel XeSS SDK 3.0.2")
 set(VEYRA_AMF_SDK_ROOT "${VEYRA_TP}/amd/AMF-SDK-1.5.3/amf/public" CACHE PATH "AMD AMF SDK public tree")
@@ -135,19 +134,16 @@ target_link_libraries(veyra_ngx PRIVATE
 target_compile_definitions(veyra_ngx PUBLIC
   VEYRA_EXPERIMENTAL_LOCAL_DLSSNR=1 VEYRA_HAS_NGX_CORE_CACHE=1 VEYRA_HAS_PAUSED_NR_RESIDUAL_REUSE=1)
 
-# NVIDIA Optical Flow: real session with the 5.x SDK, otherwise an "unavailable" stub.
-if(EXISTS "${VEYRA_NVOF_SDK_ROOT}/NvOFInterface/nvOpticalFlowD3D12.h")
-  add_library(veyra_nvof STATIC src/ngx/NvOfSession.cpp)
-  target_include_directories(veyra_nvof PUBLIC "${VEYRA_NVOF_SDK_ROOT}/NvOFInterface" "${VEYRA_NVOF_SDK_ROOT}/Common/NvOFBase")
-  message(STATUS "NVIDIA Optical Flow SDK: ${VEYRA_NVOF_SDK_ROOT}")
-else()
-  add_library(veyra_nvof STATIC src/ngx/NvOfSessionUnavailable.cpp)
-  message(STATUS "NVIDIA Optical Flow SDK not staged; NVOF guidance reports unavailable")
-endif()
+# Both GPU packages contain the real OF client; the implementation behind
+# the pinned API 5.0 headers belongs to the NVIDIA display driver.
+add_library(veyra_nvof STATIC src/ngx/NvOfSession.cpp)
+target_include_directories(veyra_nvof PRIVATE third_party/nvof/include)
 veyra_apply_warnings(veyra_nvof)
 target_compile_features(veyra_nvof PUBLIC cxx_std_20)
 target_include_directories(veyra_nvof PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(veyra_nvof PUBLIC veyra_base veyra_gfx)
+
+include(CapPlayerOpticalFlow)
 
 # ------------------------------------------------------------------- FFmpeg
 if(NOT EXISTS "${VEYRA_FFMPEG_ROOT}/include/libavutil/hwcontext_d3d12va.h")
@@ -201,6 +197,7 @@ if(EXISTS "${VEYRA_CUDA_DRIVER_INCLUDE_DIR}/cuda.h")
 endif()
 target_link_libraries(veyra_pipeline PUBLIC veyra_base veyra_gfx veyra_ngx veyra_nvof d3d12 dxgi dxguid d3dcompiler)
 target_link_libraries(veyra_pipeline PRIVATE ${FFMPEG_LIBRARIES})
+target_link_libraries(veyra_pipeline PUBLIC veyra_amd_of)
 add_dependencies(veyra_pipeline veyra_shaders)
 
 # -------------------------------------------------------------------- media

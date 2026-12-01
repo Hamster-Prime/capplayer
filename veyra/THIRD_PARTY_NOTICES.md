@@ -561,6 +561,20 @@ never committed to source control and is not endorsed by NVIDIA.
 
 FidelityFX SDK 1.1.4, upstream commit `c6efa6bf7f2027b3ec94f28578bb5965eabb9e55`, https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK . The optical-flow and DX12 backend libraries are statically linked. Copyright (C) 2024 Advanced Micro Devices, Inc.; MIT license, reproduced in the package's `licenses/AMD_FIDELITYFX_LICENSE.txt`. This is optical flow, not AMD NR or AMD super resolution.
 
+CapPlayer includes the unchanged standalone optical-flow/DX12 source subset
+and precompiled shader permutations in `third_party/amd-optical-flow/`.
+Its manifest records the official v1.1.4 SDK archive and per-file SHA256.
+The MIT license accompanies the install as `licenses/AMD-OPTICAL-FLOW-MIT.txt`;
+Microsoft's D3DX12 and PIX helper headers also retain their MIT notices.
+
+## CapPlayer NVIDIA Optical Flow API headers
+
+`third_party/nvof/` contains only NVIDIA's MIT-licensed API 5.0 common and
+D3D12 headers. The source, revision and SHA256 are in its README; original
+copyright notices are retained. `NvOfSession` loads `nvofapi64.dll` from
+the installed NVIDIA driver in System32. No SDK or driver binaries are
+redistributed. See `licenses/NVIDIA-OPTICAL-FLOW-MIT.txt`.
+
 ## Microsoft Visual C++ Runtime
 
 The package includes unmodified x64 `vcruntime140.dll`, `vcruntime140_1.dll`, and `msvcp140.dll` from the Visual Studio 2022 C++ Redistributables directory for FFmpeg and XeSS. These are Microsoft Distributable Code under the [Visual Studio software terms](https://visualstudio.microsoft.com/license-terms/vs2022-ga-diagnosticbuildtools/); Windows system and GPU driver DLLs are not copied. Veyra itself uses the static MSVC runtime.

@@ -84,7 +84,15 @@ const CaptureFormat* automaticFormat(const std::vector<CaptureFormat>& formats){
     return best;
 }
 struct DeviceScan { std::vector<CaptureDevice> video,audio; };
-struct FormatScan { std::wstring device; std::vector<CaptureFormat> formats; veyra::source::CaptureFormatQueryInfo info; };
+struct FormatRequest {std::wstring device,key;uint64_t generation=0;bool preview=false;};
+struct FormatScan {
+    FormatRequest request;std::vector<CaptureFormat> formats;veyra::source::CaptureFormatQueryInfo info;
+    std::wstring note()const{
+        if(info.partial)return std::format(L"部分采集能力读取失败（{}，0x{:08x}），列表可能不完整。",info.stage,uint32_t(info.code));
+        if(formats.empty())return L"未读到此设备的格式，可刷新设备重试。";
+        return {};
+    }
+};
 
 class Application {
     capui::Window ui;
@@ -96,14 +104,18 @@ class Application {
     std::unique_ptr<veyra::ui::PlayerUiFacade> facade;
     DeviceScan devices;
     std::vector<CaptureFormat> formats;std::wstring formatsFor;
+    std::optional<FormatScan> previewResult;
+    std::optional<std::wstring> previewDevice;
     // DirectShow probes: one at a time on a detached thread (a driver can hang
     // in enumeration; a std::async future would then block exit forever).
-    // The newest format request waits behind a running probe.
+    // Committed-source and settings-preview requests have independent queues
+    // and generations, so Cancel or a later profile cannot adopt a stale reply.
     std::future<DeviceScan> deviceJob;
     std::future<FormatScan> formatJob;
     ULONGLONG probeStarted=0;
     bool deviceScanQueued=false;
-    std::optional<std::pair<std::wstring,std::wstring>> formatQueued;
+    std::optional<FormatRequest> formatQueued,previewQueued;
+    uint64_t formatGeneration=0,activeGeneration=0,previewGeneration=0;
     veyra::engine::EnhancementSettings lastApplied;bool appliedValid=false;
     std::wstring folder=config.folder(),pendingShot,lastSaved,lastRecordingNote,openedPath,lastWarning;
     bool closing=false,connectWhenReady=false,wasRecording=false;
@@ -146,19 +158,27 @@ class Application {
             return scan;
         });
     }
-    void startFormatScan(const std::wstring& device,const std::wstring& preferredKey){
-        if(device.empty())return;
-        if(probing()){formatQueued={device,preferredKey};return;}
-        formatQueued.reset();probeStarted=GetTickCount64();
-        formatJob=detached<FormatScan>([device,preferredKey]{
-            FormatScan scan;scan.device=device;
-            scan.formats=CaptureCardSource::formatsByPath(device,&scan.info,preferredKey);
+    void launchFormatScan(FormatRequest request){
+        probeStarted=GetTickCount64();
+        formatJob=detached<FormatScan>([request=std::move(request)]{
+            FormatScan scan;scan.request=request;
+            scan.formats=CaptureCardSource::formatsByPath(request.device,&scan.info,request.key);
             return scan;
         });
     }
+    void startFormatScan(const std::wstring& device,const std::wstring& preferredKey,bool preview=false){
+        if(device.empty())return;
+        if(preview)previewResult.reset();
+        FormatRequest request{device,preferredKey,++formatGeneration,preview};
+        (preview?previewGeneration:activeGeneration)=request.generation;
+        auto& queued=preview?previewQueued:formatQueued;
+        if(probing()){queued=request;return;}
+        queued.reset();launchFormatScan(std::move(request));
+    }
     void runQueuedProbe(){
         if(probing())return;
-        if(formatQueued){auto q=*formatQueued;startFormatScan(q.first,q.second);}
+        auto& queued=previewQueued&&!(formatQueued&&connectWhenReady)?previewQueued:formatQueued;
+        if(queued){auto request=std::move(*queued);queued.reset();launchFormatScan(std::move(request));}
         else if(deviceScanQueued)startDeviceScan();
     }
     void pollJobs(){
@@ -178,14 +198,21 @@ class Application {
         }
         if(formatJob.valid()&&formatJob.wait_for(0s)==std::future_status::ready){
             auto scan=formatJob.get();
-            if(scan.device!=options.deviceId){
-                // Stale answer for a device the user has left: ask again for the current one.
-                if(!options.deviceId.empty()&&formatsFor!=options.deviceId)startFormatScan(options.deviceId,options.formatKey);
+            const auto& request=scan.request;
+            if(request.preview){
+                if(request.generation==previewGeneration&&previewDevice==request.device){
+                    ui.setFormatsFor(request.device,scan.formats,scan.note());
+                    previewResult=std::move(scan);
+                }
                 runQueuedProbe();return;
             }
-            formats=std::move(scan.formats);formatsFor=scan.device;
-            std::wstring note;
-            if(scan.info.partial)note=std::format(L"部分采集能力读取失败（{}，0x{:08x}），列表可能不完整。",scan.info.stage,uint32_t(scan.info.code));
+            if(request.generation!=activeGeneration||request.device!=options.deviceId){
+                // A refresh, draft change or Apply may have queued a newer
+                // request for the same device; its older answer is stale too.
+                runQueuedProbe();return;
+            }
+            const auto note=scan.note();
+            formats=std::move(scan.formats);formatsFor=request.device;
             ui.setFormats(formats,note);
             if(connectWhenReady){connectWhenReady=false;connect();}
         }
@@ -286,14 +313,30 @@ class Application {
     }
     void persist(){if(!options.deviceId.empty()&&!config.save(options))ui.presentMessage(L"配置未能保存，下次启动不会记忆。");}
     void apply(const Options& o){
-        const bool reconnect=o.formatKey!=options.formatKey||o.audio!=options.audio||o.audioPath!=options.audioPath||
+        const bool differentDevice=o.deviceId!=options.deviceId;
+        const bool reconnect=differentDevice||o.formatKey!=options.formatKey||o.audio!=options.audio||o.audioPath!=options.audioPath||
             o.colorSpace!=options.colorSpace||o.colorRange!=options.colorRange||
             o.settings.captureAudio!=options.settings.captureAudio||o.settings.captureBuffer!=options.settings.captureBuffer;
         const bool presentation=o.presentation!=options.presentation;
         options=o;persist();
+        if(reconnect&&previewResult&&previewResult->request.device==options.deviceId){
+            // The user selected all axes against this exact device's preview
+            // list. Adopt it with the request, rather than reload a profile and
+            // lose the selected resolution/frame rate on the device switch.
+            formats=std::move(previewResult->formats);formatsFor=options.deviceId;previewResult.reset();
+            activeGeneration=++formatGeneration;formatQueued.reset();
+        }else if(differentDevice){
+            formats.clear();formatsFor.clear();
+            activeGeneration=++formatGeneration;formatQueued.reset();
+        }
         configureOutput();
         if(presentation&&engine){auto p=options.presentation;p.fullscreen=ui.fullscreen();engine->requestPresentation(p);}
-        if(reconnect){disconnect();connect();return;}
+        if(reconnect){
+            disconnect();
+            if(formatsFor==options.deviceId){connectWhenReady=false;connect();}
+            else if(!options.deviceId.empty()){connectWhenReady=true;startFormatScan(options.deviceId,options.formatKey);}
+            return;
+        }
         const auto settings=effectiveSettings();
         if(facade&&(!appliedValid||settings!=lastApplied)){
             if(facade->applySettings(settings)){lastApplied=settings;appliedValid=true;}
@@ -411,10 +454,30 @@ class Application {
         switch(act){
             case Action::ApplyOptions:case Action::ToggleSuperResolution:case Action::ToggleFrameGeneration:
             case Action::ToggleMute:apply(o);break;
+            case Action::PreviewDevice:{
+                // Device/profile changes are drafts. Read the target profile
+                // and its formats, but leave the running source untouched
+                // until the settings form's Apply button is pressed.
+                const auto id=o.deviceId.empty()?resolveDevice(L""):o.deviceId;
+                previewDevice=id;previewResult.reset();
+                previewGeneration=++formatGeneration;previewQueued.reset();
+                Options p=config.load(id,o.profile.empty()?config.lastProfile(id):o.profile);
+                if(p.deviceId==options.deviceId&&p.profile==options.profile)p=options;
+                if(auto notes=caps.sanitize(p.settings);!notes.empty())ui.presentMessage(L"部分效果在本机不可用，已关闭："+notes);
+                ui.setPreviewOptions(p);
+                if(id.empty())ui.setFormatsFor(id,{},L"没有找到目标采集卡。");
+                else if(id!=formatsFor||(!p.formatKey.empty()&&!veyra::source::selectCaptureFormat(formats,-1,p.formatKey)))
+                    startFormatScan(id,p.formatKey,true);
+                break;
+            }
+            case Action::EndSettingsPreview:
+                previewDevice.reset();previewResult.reset();
+                previewGeneration=++formatGeneration;previewQueued.reset();
+                break;
             case Action::ToggleFullscreen:{auto p=options.presentation;p.fullscreen=ui.fullscreen();engine->requestPresentation(p);break;}
-            case Action::SelectDevice:select(resolveDevice(o.deviceId),o.deviceId==options.deviceId?o.profile:L"");break;
-            case Action::Refresh:caps.refresh();ui.setCapabilities(&caps,&hints);formatsFor.clear();
-                if(!options.deviceId.empty()){connectWhenReady=!engine->snapshot().running;startFormatScan(options.deviceId,options.formatKey);}
+            case Action::Refresh:caps.refresh(true);ui.setCapabilities(&caps,&hints);
+                if(previewDevice&&!previewDevice->empty())startFormatScan(*previewDevice,o.formatKey,true);
+                else if(!options.deviceId.empty()){connectWhenReady=!engine->snapshot().running;startFormatScan(options.deviceId,options.formatKey);}
                 startDeviceScan();break;
             case Action::Tick:tick();break;
             case Action::ChooseFolder:chooseFolder();break;

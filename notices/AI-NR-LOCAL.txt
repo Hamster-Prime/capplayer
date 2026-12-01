@@ -1,0 +1,35 @@
+CapPlayer local AI-denoise runtime components
+
+These local builds preinstall the GPU-specific NR components from the Veyra
+2.2.2 portable packages. Exact paths, sizes, SHA256 and upstream provenance are
+recorded in runtime/component-manifest.json. The staging script pins the source
+manifest and verifies every selected file. The components are copied unchanged
+and remain outside source Git and the source archive.
+
+NVIDIA build:
+- Community ShortFuse compat-fp16 310.9.16.0, unsigned (NotSigned):
+  runtime/experimental/nr-ampere/nvngx_dlssnr.dll
+  SHA256 CDFA6C1EC784867182164C7836F324F087B5C9F374D0C9FE46F54999FEABF3ED
+- Unmodified NVIDIA-signed original 310.8.0.0, for RTX 50:
+  runtime/experimental/nr-original/nvngx_dlssnr.dll
+  SHA256 E16BCF15E16E13F527491CDF7845B2FE6521A738D8F7C9C721866A8496E1FC8E
+
+AMD build:
+- RX 9000: lmxxf 0.44 host DLLs, model assets and kernels in runtime/amd-nr.
+  Host MIT and HIP API notices remain in that directory. The model weights
+  derived from NVIDIA are not covered by the host's MIT license.
+- RX 7000: RDNA3 worker, original NVIDIA NR network, ZLUDA libraries, kernels
+  and translation cache in runtime/amd-nr-rdna3, including the MIT/Apache
+  notices. The ZLUDA license does not relicense the NVIDIA network.
+- AMD's compatible graphics/HIP 7 runtime must be installed on the machine.
+  No GPU driver DLL is copied into this application package.
+
+Original upstream notices are in licenses/VEYRA-THIRD_PARTY_NOTICES.md,
+including "User-provided ShortFuse NR 310.9.16", "NVIDIA original NR restored
+in 2.0.2", "lmxxf AMD NR local integration" and "RX 7000 experimental NR
+provider". See also licenses/NVIDIA_RTX_SDK_LICENSE.txt.
+
+Upstream's local experimental authorizations are not a general grant of public
+redistribution rights. These local artifacts are not release publication; they
+do not relicense the components under CapPlayer's GPL or imply vendor approval.
+The public packaging mode omits these experimental NR assets.

@@ -1,6 +1,7 @@
 #include "veyra/guidance/AmdOpticalFlow.h"
 #include "veyra/pipeline/GpuPassUtils.h"
 #include "veyra/Log.h"
+#include <bit>
 #ifdef VEYRA_HAS_AMD_OF
 #include <FidelityFX/host/ffx_opticalflow.h>
 #include <FidelityFX/host/backends/dx12/ffx_dx12.h>

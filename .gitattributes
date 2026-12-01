@@ -3,3 +3,5 @@ shaders/amd/*.h -text -whitespace
 shaders/nis/*.h -text -whitespace
 shaders/nis/*.hlsl -text -whitespace
 src/rife_ort/*.h -text -whitespace
+veyra/third_party/amd-optical-flow/** -text -whitespace
+veyra/third_party/nvof/include/*.h -text -whitespace

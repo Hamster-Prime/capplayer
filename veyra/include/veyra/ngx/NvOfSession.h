@@ -32,6 +32,10 @@ public:
     NvOfSession(const NvOfSession&) = delete;
     NvOfSession& operator=(const NvOfSession&) = delete;
 
+    // Probe this adapter (not its marketing name). No frames, registered
+    // resources or initialized processing session are required.
+    static bool deviceSupported(ID3D12Device* device);
+
     struct Desc {
         uint32_t width = 0;              // working extent (input frames)
         uint32_t height = 0;

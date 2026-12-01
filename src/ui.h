@@ -43,8 +43,8 @@ struct Status {
 
 enum class Action {
     ToggleSuperResolution, ToggleFrameGeneration, Snapshot, ToggleRecord,
-    ToggleFullscreen, ToggleMute, OpenSettings, SelectDevice, SelectFormat,
-    ApplyOptions, Close, Refresh, Tick, ChooseFolder
+    ToggleFullscreen, ToggleMute, OpenSettings,
+    ApplyOptions, Close, Refresh, Tick, ChooseFolder, PreviewDevice, EndSettingsPreview
 };
 
 class Window {
@@ -62,10 +62,13 @@ public:
     HWND videoHost() const { return video_; }
     void setCapabilities(const capplayer::Capabilities* caps, const capplayer::FgRuntimeHints* hints);
     void setOptions(const Options& o);
+    // Update the modeless form's draft without changing playback or saved options.
+    void setPreviewOptions(const Options& o);
     Options options() const { return options_; }
     void setStatus(const Status& s);
     void setDevices(const std::vector<std::pair<std::wstring,std::wstring>>& devices);
     void setFormats(const std::vector<veyra::source::CaptureFormat>& formats, const std::wstring& note);
+    void setFormatsFor(const std::wstring& device, const std::vector<veyra::source::CaptureFormat>& formats, const std::wstring& note);
     void setAudioInputs(const std::vector<std::pair<std::wstring,std::wstring>>& inputs);
     void setAudioOutputs(const std::vector<std::pair<std::wstring,std::wstring>>& outputs);
     void setAspect(double aspect); // source/display aspect used by WM_SIZING; 0 disables lock
@@ -89,7 +92,7 @@ private:
     void layout();
     void positionDock();
     void showMenu(bool show);
-    void openSettings();
+    void openSettings(int page=-1, bool floating=false, int focus=0);
     static LRESULT CALLBACK rootProc(HWND,UINT,WPARAM,LPARAM);
     static LRESULT CALLBACK panelProc(HWND,UINT,WPARAM,LPARAM);
     static LRESULT CALLBACK videoProc(HWND,UINT,WPARAM,LPARAM);
